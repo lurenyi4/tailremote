@@ -38,7 +38,8 @@ const notes = (typeof args.notes === 'string' && args.notes.trim()) ||
     ? readFileSync(args['notes-file'], 'utf8').trim() : '') ||
   `TailRemote ${version}`;
 
-if (!version) {
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$/;
+if (!version || !SEMVER_RE.test(version) || version.includes('..')) {
   console.error('Usage: generate-latest-json.mjs --version <x.y.z> --artifacts-dir <dir> [--repo <owner/repo>] [--output <path>]');
   process.exit(1);
 }

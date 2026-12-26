@@ -322,8 +322,9 @@ def _self_test() -> int:
     j5 = minify_js("function f() {\n  return\n  42\n}\nconst a = 1/*\n*/const b = 2\n")
     assert "return\n42" in j5 and "const a=1\nconst b=2" in j5, f"JS ASI newline fail: {j5!r}"
     # HTML comment stripping + raw block preservation (matched closing tag & whitespace before '>')
-    h1 = minify_html('<div><!-- comment -->\n  <TEXTAREA>  keep  \n  indent</TEXTAREA >\n  <script>const a = "</style>"; const b = "<!-- keep -->";</script>\n</div>\n')
+    h1 = minify_html('<div><!-- comment -->\n  <TEXTAREA>  keep  \n  indent</TEXTAREA >\n  <script>const a = "</style>"; const b = "<!-- keep -->";</script>\n  <script type="application/json" id="tr-initial-status">{"name": "host // keep"}</script>\n</div>\n')
     assert "<!-- comment -->" not in h1 and "<TEXTAREA>  keep  \n  indent</TEXTAREA >" in h1 and 'const a="</style>";const b="<!-- keep -->";' in h1, f"HTML fail: {h1!r}"
+    assert '<script type="application/json" id="tr-initial-status">{"name": "host // keep"}</script>' in h1, f"HTML JSON script fail: {h1!r}"
     print("minify-web.py self-test: PASS")
     return 0
 
@@ -388,12 +389,12 @@ def _check_web_dir(web_dir: str) -> int:
                 expected = re.sub(r"\s+", " ", m.group(0)).replace("( ", "(").replace(" )", ")").replace(", ", ",")
                 assert expected in css_mini, f"style.css lost calc() spacing: {expected!r}"
 
-        # 2. Verify external i18n packs & hash match i18n.js
+        # 2. Verify local i18n packs & hash match i18n.js
         rc = _check_i18n_packs(web_dir)
         if rc != 0:
             return rc
 
-        # 3. Verify full pipeline (including esbuild bundling & i18n pack stripping)
+        # 3. Verify full pipeline (including esbuild bundling, standalone boot.js, and local i18n packs)
         full_dir = os.path.join(td, "full")
         export_dir = os.path.join(td, "i18n-out")
         shutil.copytree(web_dir, full_dir)
@@ -401,21 +402,42 @@ def _check_web_dir(web_dir: str) -> int:
         if rc != 0:
             return rc
         if os.path.isdir(os.path.join(web_dir, "i18n")):
-            assert not os.path.exists(os.path.join(full_dir, "i18n")), (
-                "Staged web bundle must not retain external i18n/ directory"
+            bundled_i18n = os.path.join(full_dir, "i18n")
+            assert os.path.isdir(bundled_i18n), (
+                "Staged web bundle must retain minified local i18n/ directory"
             )
             for lang in EXTERNAL_I18N_LOCALES:
-                assert os.path.isfile(os.path.join(export_dir, f"{lang}.json")), (
-                    f"Missing exported i18n pack: {lang}.json"
+                bundled_pack = os.path.join(bundled_i18n, f"{lang}.json")
+                exported_pack = os.path.join(export_dir, f"{lang}.json")
+                assert os.path.isfile(bundled_pack), f"Missing bundled i18n pack: {lang}.json"
+                assert os.path.isfile(exported_pack), f"Missing exported i18n pack: {lang}.json"
+                assert open(bundled_pack, "rb").read() == open(exported_pack, "rb").read(), (
+                    f"Bundled i18n pack differs from canonical export: {lang}.json"
                 )
+        if os.path.isfile(os.path.join(web_dir, "boot.js")):
+            bundled_boot = os.path.join(full_dir, "boot.js")
+            assert os.path.isfile(bundled_boot), "Staged web bundle must retain standalone boot.js"
+            if node:
+                res = subprocess.run([node, "--check", bundled_boot], capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(f"JS syntax check failed for bundled boot.js:\n{res.stderr}", file=sys.stderr)
+                    return 1
         full_index = os.path.join(full_dir, "index.html")
         if os.path.isfile(full_index):
             html_out = open(full_index, "r", encoding="utf-8").read()
-            for m in re.finditer(r'<link\b[^>]*\brel\s*=\s*["\']?modulepreload["\']?[^>]*>', html_out, re.I):
+            for m in re.finditer(r"<script\b([^>]*)>(.*?)</script\s*>", html_out, re.I | re.S):
+                attrs, body = m.group(1), m.group(2)
+                if not re.search(r"\bsrc\s*=", attrs, re.I):
+                    tm = re.search(r'\btype\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+))', attrs, re.I)
+                    stype = (tm.group(1) or tm.group(2) or tm.group(3) or "").strip().lower() if tm else ""
+                    assert stype == "application/json" or not body.strip(), (
+                        f"index.html must not contain inline executable <script> tags under strict CSP: {m.group(0)!r}"
+                    )
+            for m in re.finditer(r'<link\b[^>]*\brel\s*=\s*["\']?(?:modulepreload|preload)["\']?[^>]*>', html_out, re.I):
                 rel_target = _extract_preload_target(m.group(0))
                 if rel_target:
                     assert os.path.isfile(os.path.join(full_dir, rel_target)), (
-                        f"index.html has dangling modulepreload after bundle: {rel_target!r}"
+                        f"index.html has dangling preload after bundle: {rel_target!r}"
                     )
 
         repeat_dir = os.path.join(td, "repeat")
@@ -478,15 +500,16 @@ def _esbuild_bundle_app(esbuild: str, app_js: str) -> bytes | None:
     return res.stdout
 
 
-def _terser_minify(source: bytes) -> bytes:
-    version = "5.44.1"
+def _terser_minify(source: bytes, *, module: bool = True) -> bytes:
+    version = os.environ.get("TERSER_VERSION", "5.44.1").strip() or "5.44.1"
     terser = os.environ.get("TERSER_PATH") or shutil.which("terser")
     cmd = [terser] if terser else [shutil.which("npx") or "npx", "--yes", f"terser@{version}"]
     result = subprocess.run(cmd + ["--version"], capture_output=True, text=True,
                             shell=os.name == "nt")
     if result.returncode or result.stdout.strip() != f"terser {version}":
         raise RuntimeError(f"terser {version} required: {result.stdout} {result.stderr}")
-    result = subprocess.run(cmd + ["--module", "-c", "passes=1", "-m"],
+    flags = ["--module", "-c", "passes=1", "-m"] if module else ["-c", "passes=1", "-m"]
+    result = subprocess.run(cmd + flags,
                             input=source, capture_output=True, shell=os.name == "nt")
     if result.returncode or not result.stdout:
         raise RuntimeError(f"terser failed: {result.stderr.decode()}")
@@ -494,6 +517,7 @@ def _terser_minify(source: bytes) -> bytes:
 
 
 EXTERNAL_I18N_LOCALES = ("zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt")
+STANDALONE_JS_FILES = frozenset({"boot.js"})
 
 
 def _compute_i18n_packs(i18n_dir: str) -> tuple[str, dict[str, bytes]]:
@@ -565,6 +589,7 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
         shutil.rmtree(dist_dir)
 
     i18n_dir = os.path.join(web_dir, "i18n")
+    bundled_i18n_dir: str | None = None
     if os.path.isdir(i18n_dir):
         try:
             _, packs = _compute_i18n_packs(i18n_dir)
@@ -574,6 +599,8 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
         if export_i18n_dir:
             _export_i18n_packs(packs, export_i18n_dir)
         shutil.rmtree(i18n_dir)
+        _export_i18n_packs(packs, i18n_dir)
+        bundled_i18n_dir = os.path.abspath(i18n_dir)
 
     bundled_js = False
     removed_js: set[str] = set()
@@ -582,25 +609,27 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
         bundle_bytes = _esbuild_bundle_app(esbuild, app_js)
         if bundle_bytes is not None:
             with open(app_js, "wb") as f:
-                f.write(_terser_minify(bundle_bytes))
+                f.write(_terser_minify(bundle_bytes, module=True))
             if node:
                 res = subprocess.run([node, "--check", app_js], capture_output=True, text=True)
                 if res.returncode != 0:
                     print(f"JS syntax check failed after bundle: {app_js}\n{res.stderr}", file=sys.stderr)
                     return 1
             for name in os.listdir(web_dir):
-                if name.endswith(".js") and name != "app.js":
+                if name.endswith(".js") and name != "app.js" and name not in STANDALONE_JS_FILES:
                     os.remove(os.path.join(web_dir, name))
                     removed_js.add(name)
             bundled_js = True
 
     for root, _, files in os.walk(web_dir):
+        if bundled_i18n_dir and os.path.abspath(root) == bundled_i18n_dir:
+            continue
         for name in sorted(files):
             path = os.path.join(root, name)
             ext = os.path.splitext(name)[1].lower()
             if ext not in (".js", ".css", ".html", ".json", ".webmanifest"):
                 continue
-            if bundled_js and ext == ".js":
+            if bundled_js and ext == ".js" and name == "app.js":
                 continue
             with open(path, "rb") as f:
                 orig_bytes = f.read()
@@ -609,7 +638,7 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
             if esbuild and ext in (".js", ".css"):
                 mini_bytes = _esbuild_minify(esbuild, path, ext)
                 if mini_bytes is not None and ext == ".js":
-                    mini_bytes = _terser_minify(mini_bytes)
+                    mini_bytes = _terser_minify(mini_bytes, module=(name not in STANDALONE_JS_FILES))
 
             if mini_bytes is None:
                 orig = orig_bytes.decode("utf-8")

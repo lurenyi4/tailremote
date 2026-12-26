@@ -38,6 +38,8 @@ permissions:
 
 env:
   ESBUILD_VERSION: '0.28.2'
+  TERSER_VERSION: '5.44.1'
+  SIGN_TIMESTAMP_SERVER: 'https://timestamp.sectigo.com'
 
 jobs:
   meta:
@@ -54,13 +56,15 @@ jobs:
       - id: v
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_SIGNING_POLICY: ${{ inputs.signing_policy }}
           INPUT_WINDOWS_SIGNING: ${{ inputs.windows_signing }}
           INPUT_DRAFT: ${{ inputs.draft }}
           INPUT_PUBLISH_CLOUDFLARE: ${{ inputs.publish_cloudflare }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             RAW="$INPUT_VERSION"
             POLICY="$INPUT_SIGNING_POLICY"
             WIN_SIGNING="${INPUT_WINDOWS_SIGNING:-external}"
@@ -72,6 +76,10 @@ jobs:
             WIN_SIGNING="external"
             DRAFT="true"
             PUBLISH_CF="false"
+          fi
+          if [[ "$POLICY" != "test-signing" && "$POLICY" != "release-signing" ]]; then
+            echo "::error::Invalid signing_policy: ${POLICY}"
+            exit 1
           fi
           if [[ "$WIN_SIGNING" != "external" && "$WIN_SIGNING" != "signpath" ]]; then
             echo "::error::Invalid windows_signing mode: ${WIN_SIGNING}"
@@ -89,6 +97,10 @@ jobs:
             fi
           fi
           VERSION="${RAW#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" == *..* ]]; then
+            echo "::error::Invalid release version '${RAW}'. Must match ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ without '..'."
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
           echo "signing_policy=${POLICY}" >> "$GITHUB_OUTPUT"
@@ -116,9 +128,16 @@ jobs:
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Set macOS bundle version
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.meta.outputs.version }}" macos/Packaging/Info.plist
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.meta.outputs.version }}" macos/Packaging/Info.plist
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$RELEASE_VERSION" == *..* ]]; then
+            echo "::error::Invalid release version: ${RELEASE_VERSION}"
+            exit 1
+          fi
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${RELEASE_VERSION}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${RELEASE_VERSION}" macos/Packaging/Info.plist
 
       - name: Import Apple Developer ID certificate
         env:
@@ -169,12 +188,15 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
+          set -euo pipefail
           brew install xz
           python3 -m venv "$RUNNER_TEMP/packaging-python"
-          "$RUNNER_TEMP/packaging-python/bin/pip" install zopfli==0.2.3.post1
+          "$RUNNER_TEMP/packaging-python/bin/pip" install --disable-pip-version-check --require-hashes -r scripts/requirements-zopfli.txt
           echo "$RUNNER_TEMP/packaging-python/bin" >> "$GITHUB_PATH"
           ESBUILD_DIR="$RUNNER_TEMP/esbuild"
-          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
+          mkdir -p "$ESBUILD_DIR"
+          cp scripts/web-minify-tools/package.json scripts/web-minify-tools/package-lock.json "$ESBUILD_DIR/"
+          npm ci --prefix "$ESBUILD_DIR" --ignore-scripts --no-audit --no-fund
           ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/darwin-arm64/bin/esbuild"
           if [[ ! -x "$ESBUILD_BIN" ]]; then
             ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
@@ -182,8 +204,12 @@ jobs:
           [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
           ACTUAL_VER="$("$ESBUILD_BIN" --version)"
           [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          TERSER_BIN="$ESBUILD_DIR/node_modules/.bin/terser"
+          [[ -x "$TERSER_BIN" ]] || { echo "::error::Pinned terser binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_TERSER="$("$TERSER_BIN" --version)"
+          [[ "$ACTUAL_TERSER" == "terser ${TERSER_VERSION}" ]] || { echo "::error::Expected terser ${TERSER_VERSION}, got ${ACTUAL_TERSER}"; exit 1; }
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
-          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$TERSER_BIN" >> "$GITHUB_ENV"
 
       - name: macOS Release GUI smoke & deterministic UI fuzzer
         run: |
@@ -227,8 +253,10 @@ jobs:
         run: python3 tests/macos/test_package_compression.py -v
 
       - name: macOS size ledger
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          DMG="macos/dist/TailRemote-${{ needs.meta.outputs.version }}-arm64.dmg"
+          DMG="macos/dist/TailRemote-${RELEASE_VERSION}-arm64.dmg"
           APP="macos/.build/TailRemote.app"
           BIN_BYTES=$(stat -f%z "$APP/Contents/MacOS/TailRemote")
           WEB_BYTES=$(find "$APP/Contents/Resources/Web" -type f -exec stat -f%z {} + | awk '{s+=$1} END {print s+0}')
@@ -259,8 +287,19 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Validate release version
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          if ($env:RELEASE_VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' -or $env:RELEASE_VERSION.Contains('..')) {
+            throw "Invalid release version: $env:RELEASE_VERSION"
+          }
 
       - name: Cache Mbed TLS (Windows x64)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -268,51 +307,60 @@ jobs:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-win-x64-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.ps1', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/cng_alt/**') }}
 
-      - name: Install esbuild for AST web minification
+      - name: Install hash-pinned packaging Python deps and web minifiers
         shell: pwsh
         run: |
-          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION" terser@5.44.1
-          $npmRoot = (npm root -g).Trim()
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/requirements-zopfli.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Hash-verified zopfli installation failed' }
+          $esbuildDir = Join-Path $env:RUNNER_TEMP 'esbuild'
+          New-Item -ItemType Directory -Force -Path $esbuildDir | Out-Null
+          Copy-Item -LiteralPath 'scripts/web-minify-tools/package.json' -Destination $esbuildDir -Force
+          Copy-Item -LiteralPath 'scripts/web-minify-tools/package-lock.json' -Destination $esbuildDir -Force
+          npm ci --prefix $esbuildDir --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Lockfile-verified npm ci for web minifiers failed' }
           $resolved = $null
           foreach ($cand in @(
-            (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
-            (Join-Path $npmRoot '@esbuild\win32-x64\esbuild.exe')
+            (Join-Path $esbuildDir 'node_modules\@esbuild\win32-x64\esbuild.exe'),
+            (Join-Path $esbuildDir 'node_modules\esbuild\node_modules\@esbuild\win32-x64\esbuild.exe')
           )) {
             if (Test-Path -LiteralPath $cand) {
               $resolved = $cand
               break
             }
           }
-          if (-not $resolved) { throw "Pinned esbuild binary not found under $npmRoot" }
+          if (-not $resolved) { throw "Pinned esbuild binary not found under $esbuildDir" }
           $actual = (& $resolved --version).Trim()
           if ($actual -ne $env:ESBUILD_VERSION) { throw "Expected esbuild $env:ESBUILD_VERSION, got $actual" }
+          $terser = Join-Path $esbuildDir 'node_modules\.bin\terser.cmd'
+          if (-not (Test-Path -LiteralPath $terser)) { throw "Pinned terser binary not found at $terser" }
+          $actualTerser = (& $terser --version).Trim()
+          if ($actualTerser -ne "terser $env:TERSER_VERSION") { throw "Expected terser $env:TERSER_VERSION, got $actualTerser" }
           "ESBUILD_PATH=$resolved" >> $env:GITHUB_ENV
+          "TERSER_PATH=$terser" >> $env:GITHUB_ENV
 
-      - name: Build and package Windows x64
+      - name: Build unsigned Windows x64 binaries
+        id: build
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          ./windows/release.ps1 -Architecture x64 -Version "${{ needs.meta.outputs.version }}"
+          $cache = Join-Path $env:LOCALAPPDATA 'TailRemoteBuild'
+          $out = (& ./windows/build.ps1 -Architecture x64 -Version $env:RELEASE_VERSION -Cache $cache | Select-Object -Last 1)
+          foreach ($req in @('TailRemote.exe', 'tailremote.com', 'TailRemote.Setup.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $out $req))) {
+              throw "Required build output missing: $req in $out"
+            }
+          }
+          "out_dir=$out" >> $env:GITHUB_OUTPUT
+          "cache_dir=$cache" >> $env:GITHUB_OUTPUT
 
       - name: Windows Release GUI smoke & deterministic fuzzer
         shell: pwsh
+        env:
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
         run: |
-          $exe = Join-Path $env:LOCALAPPDATA 'TailRemoteBuild\build-x64\Release\TailRemote.exe'
+          $exe = Join-Path $env:OUT_DIR 'TailRemote.exe'
           ./tests/gui/windows_panel_render.ps1 -ExePath $exe -CaptureDirectory (Join-Path $env:RUNNER_TEMP 'panel-render')
-
-      - name: Windows size ledger
-        shell: pwsh
-        run: |
-          $setup = "dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe"
-          $setupBytes = (Get-Item -LiteralPath $setup).Length
-          $zip = "dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64.zip"
-          $zipBytes = (Get-Item -LiteralPath $zip).Length
-          @(
-            "### Windows Size Ledger"
-            "| Segment | Bytes | KB |"
-            "| --- | ---: | ---: |"
-            ("| Installer (`setup.exe`) | {0} | {1:F1} |" -f $setupBytes, ($setupBytes / 1000.0))
-            ("| Portable (`.zip`) | {0} | {1:F1} |" -f $zipBytes, ($zipBytes / 1000.0))
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Check SignPath secrets
         if: needs.meta.outputs.windows_signing == 'signpath'
@@ -325,8 +373,84 @@ jobs:
             throw 'SIGNPATH_API_TOKEN and SIGNPATH_ORGANIZATION_ID are required.'
           }
 
-      - name: Upload unsigned Windows artifacts
-        id: unsigned_windows_artifact
+      - name: Upload unsigned Windows inner binaries (SignPath Stage 1)
+        id: unsigned_windows_inner_artifact
+        if: needs.meta.outputs.windows_signing == 'signpath'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-x64-unsigned-inner
+          path: |
+            ${{ steps.build.outputs.out_dir }}/TailRemote.exe
+            ${{ steps.build.outputs.out_dir }}/tailremote.com
+          if-no-files-found: error
+
+      - name: Submit Stage 1 Windows inner binaries to SignPath.io
+        if: needs.meta.outputs.windows_signing == 'signpath'
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG || 'tailremote' }}
+          signing-policy-slug: ${{ needs.meta.outputs.signing_policy }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_INNER_ARTIFACT_CONFIG || 'windows-zip' }}
+          github-artifact-id: ${{ steps.unsigned_windows_inner_artifact.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed-inner
+
+      - name: Verify and stage signed Windows inner binaries before packaging
+        if: needs.meta.outputs.windows_signing == 'signpath'
+        shell: pwsh
+        env:
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
+          SIGNING_POLICY: ${{ needs.meta.outputs.signing_policy }}
+        run: |
+          foreach ($name in @('TailRemote.exe', 'tailremote.com')) {
+            $signed = Get-ChildItem -LiteralPath 'dist-signed-inner' -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $signed) {
+              throw "Stage 1 signed binary not found in dist-signed-inner: $name"
+            }
+            $sig = Get-AuthenticodeSignature -LiteralPath $signed.FullName
+            if ($env:SIGNING_POLICY -eq 'release-signing') {
+              if ($sig.Status -ne 'Valid') {
+                throw "Stage 1 Authenticode verification failed for ${name}: $($sig.Status) - $($sig.StatusMessage)"
+              }
+            } elseif (-not $sig.SignerCertificate -or $sig.Status -eq 'NotSigned' -or $sig.Status -eq 'HashMismatch') {
+              throw "Stage 1 Authenticode signature missing or corrupted for ${name}: $($sig.Status)"
+            }
+            Copy-Item -LiteralPath $signed.FullName -Destination (Join-Path $env:OUT_DIR $name) -Force
+          }
+
+      - name: Package Windows x64 release artifacts
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          CACHE_DIR: ${{ steps.build.outputs.cache_dir }}
+        run: |
+          ./windows/release.ps1 -Architecture x64 -Version $env:RELEASE_VERSION -Cache $env:CACHE_DIR -SkipBuild
+          $setup = "dist/TailRemote-$env:RELEASE_VERSION-windows-x64-setup.exe"
+          $zip = "dist/TailRemote-$env:RELEASE_VERSION-windows-x64.zip"
+          python windows/tests/verify_packaged_release.py $setup $zip
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaged release verification failed' }
+
+      - name: Windows size ledger
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          $setup = "dist/TailRemote-$env:RELEASE_VERSION-windows-x64-setup.exe"
+          $setupBytes = (Get-Item -LiteralPath $setup).Length
+          $zip = "dist/TailRemote-$env:RELEASE_VERSION-windows-x64.zip"
+          $zipBytes = (Get-Item -LiteralPath $zip).Length
+          @(
+            "### Windows Size Ledger"
+            "| Segment | Bytes | KB |"
+            "| --- | ---: | ---: |"
+            ("| Installer (`setup.exe`) | {0} | {1:F1} |" -f $setupBytes, ($setupBytes / 1000.0))
+            ("| Portable (`.zip`) | {0} | {1:F1} |" -f $zipBytes, ($zipBytes / 1000.0))
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload unsigned Windows artifacts (external signing)
+        if: needs.meta.outputs.windows_signing == 'external'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-x64-unsigned
@@ -335,7 +459,38 @@ jobs:
             dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe
           if-no-files-found: error
 
-      - name: Submit Windows artifacts to SignPath.io
+      - name: Upload unsigned Windows inner binaries (external signing)
+        if: needs.meta.outputs.windows_signing == 'external'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-x64-unsigned-binaries
+          path: |
+            ${{ steps.build.outputs.out_dir }}/TailRemote.exe
+            ${{ steps.build.outputs.out_dir }}/tailremote.com
+            ${{ steps.build.outputs.out_dir }}/TailRemote.Setup.exe
+            ${{ steps.build.outputs.out_dir }}/LICENSE
+            ${{ steps.build.outputs.out_dir }}/THIRD_PARTY_LICENSES.md
+          if-no-files-found: error
+
+      - name: Attest unsigned Windows build provenance (external signing)
+        if: needs.meta.outputs.windows_signing == 'external'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64.zip
+            dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe
+
+      - name: Upload Windows installer for Stage 2 signing
+        id: unsigned_windows_setup_artifact
+        if: needs.meta.outputs.windows_signing == 'signpath'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-x64-unsigned-setup
+          path: |
+            dist/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+
+      - name: Submit Stage 2 Windows installer to SignPath.io
         if: needs.meta.outputs.windows_signing == 'signpath'
         uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2.3
         with:
@@ -343,17 +498,40 @@ jobs:
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG || 'tailremote' }}
           signing-policy-slug: ${{ needs.meta.outputs.signing_policy }}
-          artifact-configuration-slug: windows-zip
-          github-artifact-id: ${{ steps.unsigned_windows_artifact.outputs.artifact-id }}
+          artifact-configuration-slug: ${{ secrets.SIGNPATH_SETUP_ARTIFACT_CONFIG || 'windows-zip' }}
+          github-artifact-id: ${{ steps.unsigned_windows_setup_artifact.outputs.artifact-id }}
           wait-for-completion: true
-          output-artifact-directory: dist-signed
+          output-artifact-directory: dist-signed-setup
 
-      - name: Signed Windows installer size ledger
+      - name: Verify signed Windows installer and assemble final artifacts
         if: needs.meta.outputs.windows_signing == 'signpath'
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          SIGNING_POLICY: ${{ needs.meta.outputs.signing_policy }}
         run: |
-          $setup = 'dist-signed/TailRemote-${{ needs.meta.outputs.version }}-windows-x64-setup.exe'
-          $setupBytes = (Get-Item -LiteralPath $setup).Length
+          $setupName = "TailRemote-$env:RELEASE_VERSION-windows-x64-setup.exe"
+          $zipName = "TailRemote-$env:RELEASE_VERSION-windows-x64.zip"
+          $signedSetup = Get-ChildItem -LiteralPath 'dist-signed-setup' -Recurse -File -Filter $setupName | Select-Object -First 1
+          if (-not $signedSetup) {
+            throw "Stage 2 signed installer not found in dist-signed-setup: $setupName"
+          }
+          $sig = Get-AuthenticodeSignature -LiteralPath $signedSetup.FullName
+          if ($env:SIGNING_POLICY -eq 'release-signing') {
+            if ($sig.Status -ne 'Valid') {
+              throw "Stage 2 Authenticode verification failed for ${setupName}: $($sig.Status) - $($sig.StatusMessage)"
+            }
+          } elseif (-not $sig.SignerCertificate -or $sig.Status -eq 'NotSigned' -or $sig.Status -eq 'HashMismatch') {
+            throw "Stage 2 Authenticode signature missing or corrupted for ${setupName}: $($sig.Status)"
+          }
+          New-Item -ItemType Directory -Force -Path 'dist-signed' | Out-Null
+          $finalSetup = Join-Path 'dist-signed' $setupName
+          $finalZip = Join-Path 'dist-signed' $zipName
+          Copy-Item -LiteralPath $signedSetup.FullName -Destination $finalSetup -Force
+          Copy-Item -LiteralPath (Join-Path 'dist' $zipName) -Destination $finalZip -Force
+          python windows/tests/verify_packaged_release.py $finalSetup $finalZip
+          if ($LASTEXITCODE -ne 0) { throw 'Signed Windows packaged release verification failed' }
+          $setupBytes = (Get-Item -LiteralPath $finalSetup).Length
           "Signed Windows setup.exe: $setupBytes bytes." >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload signed Windows artifacts
@@ -370,29 +548,41 @@ jobs:
     if: needs.meta.outputs.signing_policy == 'release-signing'
     needs: meta
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36 # archlinux:base-devel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Arch build dependencies
         run: |
+          set -euo pipefail
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf libdrm wayland wayland-protocols libpipewire libei wl-clipboard \
             curl openssl bzip2 tar zstd python nodejs npm x264
-          npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
-          ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
+          ESBUILD_DIR=/opt/tailremote-esbuild
+          mkdir -p "$ESBUILD_DIR"
+          cp scripts/web-minify-tools/package.json scripts/web-minify-tools/package-lock.json "$ESBUILD_DIR/"
+          npm ci --prefix "$ESBUILD_DIR" --ignore-scripts --no-audit --no-fund
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/linux-x64/bin/esbuild"
           [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
           ACTUAL_VER="$("$ESBUILD_BIN" --version)"
           [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
-          ESBUILD_DIR=/opt/tailremote-esbuild
-          chmod -R a+rX /opt/tailremote-esbuild
+          TERSER_BIN="$ESBUILD_DIR/node_modules/.bin/terser"
+          [[ -x "$TERSER_BIN" ]] || { echo "::error::Pinned terser binary not found at $TERSER_BIN"; exit 1; }
+          ACTUAL_TERSER="$("$TERSER_BIN" --version)"
+          [[ "$ACTUAL_TERSER" == "terser ${TERSER_VERSION}" ]] || { echo "::error::Expected terser ${TERSER_VERSION}, got ${ACTUAL_TERSER}"; exit 1; }
+          chmod -R a+rX "$ESBUILD_DIR"
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
-          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$TERSER_BIN" >> "$GITHUB_ENV"
 
       - name: Build Arch package
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" == *..* ]]; then
+            echo "::error::Invalid release version: ${VERSION}"
+            exit 1
+          fi
           PKGVER="${VERSION//-/_}"
           useradd -m builder
           WORK_DIR="/tmp/tailremote-arch-pkg"
@@ -402,7 +592,7 @@ jobs:
           chown -R builder:builder "$WORK_DIR"
           chmod -R a+rX "$PWD"
           echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
-          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' ESBUILD_PATH='$ESBUILD_PATH' ESBUILD_VERSION='$ESBUILD_VERSION' makepkg -f --noconfirm"
+          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' ESBUILD_PATH='$ESBUILD_PATH' ESBUILD_VERSION='$ESBUILD_VERSION' TERSER_PATH='$TERSER_PATH' TERSER_VERSION='$TERSER_VERSION' makepkg -f --noconfirm"
           cp "$WORK_DIR"/tailremote-*.pkg.tar.zst dist/
           ls -lh dist/
 
@@ -430,7 +620,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Debian/Ubuntu build dependencies and pinned esbuild
+        env:
+          ESBUILD_PKG: ${{ matrix.esbuild_pkg }}
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config \
@@ -438,40 +631,61 @@ jobs:
             libssl-dev libpam0g-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
             libxkbcommon0 python3 dpkg-dev binutils
           ESBUILD_DIR="$RUNNER_TEMP/esbuild"
-          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" terser@5.44.1
-          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          mkdir -p "$ESBUILD_DIR"
+          cp scripts/web-minify-tools/package.json scripts/web-minify-tools/package-lock.json "$ESBUILD_DIR/"
+          npm ci --prefix "$ESBUILD_DIR" --ignore-scripts --no-audit --no-fund
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${ESBUILD_PKG}/bin/esbuild"
           if [[ ! -x "$ESBUILD_BIN" ]]; then
             ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
           fi
           [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
           ACTUAL_VER="$("$ESBUILD_BIN" --version)"
           [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          TERSER_BIN="$ESBUILD_DIR/node_modules/.bin/terser"
+          [[ -x "$TERSER_BIN" ]] || { echo "::error::Pinned terser binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_TERSER="$("$TERSER_BIN" --version)"
+          [[ "$ACTUAL_TERSER" == "terser ${TERSER_VERSION}" ]] || { echo "::error::Expected terser ${TERSER_VERSION}, got ${ACTUAL_TERSER}"; exit 1; }
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
-          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$TERSER_BIN" >> "$GITHUB_ENV"
 
       - name: Build and test Linux host
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$RELEASE_VERSION" == *..* ]]; then
+            echo "::error::Invalid release version: ${RELEASE_VERSION}"
+            exit 1
+          fi
           cmake -S linux -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DTAILREMOTE_VERSION="${{ needs.meta.outputs.version }}"
+            -DTAILREMOTE_VERSION="$RELEASE_VERSION"
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 
       - name: Build Debian package
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          DEB_ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           ./linux/packaging/deb/build-deb.sh \
             --binary build-linux/tailremote \
-            --version "${{ needs.meta.outputs.version }}" \
-            --arch "${{ matrix.arch }}" \
+            --version "$RELEASE_VERSION" \
+            --arch "$DEB_ARCH" \
             --out-dir dist
           ls -lh dist/
 
       - name: Linux .deb size ledger
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          DEB_ARCH: ${{ matrix.arch }}
         run: |
-          DEB="dist/tailremote_${{ needs.meta.outputs.version }}_${{ matrix.arch }}.deb"
+          set -euo pipefail
+          DEB="dist/tailremote_${RELEASE_VERSION}_${DEB_ARCH}.deb"
           DEB_BYTES=$(stat -c%s "$DEB")
           {
-            echo "### Linux .deb Size Ledger (${{ matrix.arch }})"
+            echo "### Linux .deb Size Ledger (${DEB_ARCH})"
             echo "| Segment | Bytes | KB |"
             echo "| --- | ---: | ---: |"
             awk -v d="$DEB_BYTES" 'BEGIN { printf "| Package (`.deb`) | %d | %.1f |\n", d, d/1000 }'
@@ -526,9 +740,16 @@ jobs:
           path: release-artifacts
 
       - name: Prepare unversioned latest aliases and SHA-256 checksums
+        env:
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
         run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$RELEASE_VERSION" == *..* ]]; then
+            echo "::error::Invalid release version: ${RELEASE_VERSION}"
+            exit 1
+          fi
           mkdir -p latest-aliases
-          V="${{ needs.meta.outputs.version }}"
+          V="$RELEASE_VERSION"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.dmg" ]] && cp "release-artifacts/TailRemote-${V}-arm64.dmg" "latest-aliases/TailRemote-arm64.dmg"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.zip" ]] && cp "release-artifacts/TailRemote-${V}-arm64.zip" "latest-aliases/TailRemote-arm64.zip"
           [[ -f "release-artifacts/TailRemote-${V}-arm64.tar.xz" ]] && cp "release-artifacts/TailRemote-${V}-arm64.tar.xz" "latest-aliases/TailRemote-arm64.tar.xz"
@@ -543,18 +764,73 @@ jobs:
           [[ -f "release-artifacts/tailremote_${V}_arm64.deb" ]] && cp "release-artifacts/tailremote_${V}_arm64.deb" "latest-aliases/tailremote-arm64.deb"
           (cd release-artifacts && shopt -s nullglob && sha256sum TailRemote-* tailremote-*.pkg.tar.zst tailremote_*.deb > SHA256SUMS.txt)
           (cd latest-aliases && shopt -s nullglob && for f in TailRemote-* tailremote-*; do sha256sum "$f" > "${f}.sha256"; done)
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+          (cd latest-aliases && shopt -s nullglob && for s in *.sha256; do sha256sum -c "$s"; done)
           ls -la release-artifacts latest-aliases
+
+      - name: Sign Linux packages and SHA256SUMS.txt (when signing keys configured)
+        env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          SIGN_TARGETS=(release-artifacts/SHA256SUMS.txt release-artifacts/tailremote-*.pkg.tar.zst release-artifacts/tailremote_*.deb)
+          SIGNED_ANY=false
+
+          if [[ -n "$RELEASE_GPG_PRIVATE_KEY" ]]; then
+            GNUPGHOME="$(mktemp -d "${RUNNER_TEMP}/gnupg.XXXXXX")"
+            chmod 700 "$GNUPGHOME"
+            export GNUPGHOME
+            trap 'rm -rf "$GNUPGHOME"' EXIT
+            printf '%s' "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+            for f in "${SIGN_TARGETS[@]}"; do
+              if [[ -n "$RELEASE_GPG_PASSPHRASE" ]]; then
+                printf '%s' "$RELEASE_GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "${f}.asc" "$f"
+              else
+                gpg --batch --yes --armor --detach-sign --output "${f}.asc" "$f"
+              fi
+              gpg --batch --verify "${f}.asc" "$f"
+            done
+            rm -rf "$GNUPGHOME"
+            trap - EXIT
+            SIGNED_ANY=true
+          fi
+
+          if [[ -n "$RELEASE_ED25519_PRIVATE_KEY" ]]; then
+            KEY_DIR="$(mktemp -d "${RUNNER_TEMP}/ed25519.XXXXXX")"
+            chmod 700 "$KEY_DIR"
+            trap 'rm -rf "$KEY_DIR"' EXIT
+            printf '%s\n' "$RELEASE_ED25519_PRIVATE_KEY" > "${KEY_DIR}/priv.pem"
+            chmod 600 "${KEY_DIR}/priv.pem"
+            openssl pkey -in "${KEY_DIR}/priv.pem" -pubout -out "${KEY_DIR}/pub.pem"
+            for f in "${SIGN_TARGETS[@]}"; do
+              openssl pkeyutl -sign -inkey "${KEY_DIR}/priv.pem" -rawin -in "$f" -out "${f}.sig"
+              openssl pkeyutl -verify -pubin -inkey "${KEY_DIR}/pub.pem" -rawin -in "$f" -sigfile "${f}.sig"
+            done
+            rm -rf "$KEY_DIR"
+            trap - EXIT
+            SIGNED_ANY=true
+          fi
+
+          if [[ "$SIGNED_ANY" != "true" ]]; then
+            echo "::notice::No RELEASE_GPG_PRIVATE_KEY or RELEASE_ED25519_PRIVATE_KEY secret configured; relying on GitHub SLSA build provenance attestations and SHA256SUMS.txt."
+          fi
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          WIN_SIGNING: ${{ needs.meta.outputs.windows_signing }}
+          DRAFT: ${{ needs.meta.outputs.draft }}
           RELEASE_NOTES: ${{ inputs.notes || format('TailRemote {0}', needs.meta.outputs.tag) }}
         run: |
+          set -euo pipefail
           printf '%s' "$RELEASE_NOTES" > release-notes.txt
-          V="${{ needs.meta.outputs.version }}"
-          TAG="${{ needs.meta.outputs.tag }}"
-          WIN_SIGNING="${{ needs.meta.outputs.windows_signing }}"
-          DRAFT="${{ needs.meta.outputs.draft }}"
+          V="$RELEASE_VERSION"
+          TAG="$RELEASE_TAG"
           if [[ "$WIN_SIGNING" != "signpath" ]]; then
             DRAFT="true"
           fi
@@ -601,16 +877,19 @@ jobs:
       - name: Upload fallback binaries to Cloudflare R2 (if configured)
         if: needs.meta.outputs.publish_cloudflare == 'true' && needs.meta.outputs.windows_signing == 'signpath'
         env:
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET || 'tailremote-releases' }}
         run: |
+          set -euo pipefail
           if [[ -z "$AWS_ACCESS_KEY_ID" || -z "$AWS_SECRET_ACCESS_KEY" || -z "$R2_ENDPOINT" ]]; then
             echo "Skipping R2 upload (R2 secrets not configured)."
             exit 0
           fi
-          aws s3 cp release-artifacts/ "s3://${R2_BUCKET}/releases/${{ needs.meta.outputs.tag }}/" \
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+          aws s3 cp release-artifacts/ "s3://${R2_BUCKET}/releases/${RELEASE_TAG}/" \
             --recursive \
             --endpoint-url "$R2_ENDPOINT"
           aws s3 cp latest-aliases/ "s3://${R2_BUCKET}/releases/latest/" \

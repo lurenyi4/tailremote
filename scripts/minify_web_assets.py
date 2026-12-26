@@ -162,7 +162,10 @@ def minify_html(src: str, js_minifier: Callable[[str], str] | None = None) -> st
         if m.group(1).lower() == "script" and js_minifier is not None:
             sm = re.match(r"(<script\b[^>]*>)(.*?)(</script\s*>)", blk, re.I | re.S)
             if sm and "src=" not in sm.group(1).lower() and sm.group(2).strip():
-                blk = sm.group(1) + js_minifier(sm.group(2)).strip() + sm.group(3)
+                tm = re.search(r'\btype\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+))', sm.group(1), re.I)
+                script_type = (tm.group(1) or tm.group(2) or tm.group(3) or "").strip().lower() if tm else ""
+                if script_type in ("", "text/javascript", "application/javascript", "module"):
+                    blk = sm.group(1) + js_minifier(sm.group(2)).strip() + sm.group(3)
         out_parts.append(blk)
         pos = m.end()
     tail = _minify_html_chunk(src[pos:])

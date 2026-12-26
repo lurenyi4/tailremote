@@ -8,20 +8,30 @@ const DROP_PROBE_THROTTLE_MS = 130;
 const DROP_PROBE_MOVE_PX = 12;
 const DROP_STALE_PX = 16;
 const DROP_FINAL_PROBE_TIMEOUT_MS = 280;
+export const MAX_DROP_DEPTH = 32;
+export const MAX_DROP_FILES = 2000;
 
-async function readAllDirectoryEntries(dirEntry) {
+async function readAllDirectoryEntries(dirEntry, limit = MAX_DROP_FILES) {
   const reader = dirEntry.createReader();
   const entries = [];
-  while (true) {
+  while (entries.length < limit) {
     const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
     if (!batch || batch.length === 0) break;
+    const remaining = limit - entries.length;
+    if (batch.length > remaining) {
+      entries.push(...batch.slice(0, remaining));
+      break;
+    }
     entries.push(...batch);
   }
   return entries;
 }
 
-async function walkEntry(entry, prefix, topLevel, isTopDir, out) {
+export async function walkEntry(entry, prefix, topLevel, isTopDir, out, depth = 0, state = { files: 0 }) {
+  if (depth > MAX_DROP_DEPTH || state.files >= MAX_DROP_FILES || out.length >= MAX_DROP_FILES) return;
   if (entry.isFile) {
+    if (state.files >= MAX_DROP_FILES || out.length >= MAX_DROP_FILES) return;
+    state.files++;
     const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
     const relPath = prefix ? `${prefix}/${entry.name}` : (file.name || entry.name || 'file');
     out.push({
@@ -38,9 +48,13 @@ async function walkEntry(entry, prefix, topLevel, isTopDir, out) {
     return;
   }
   if (entry.isDirectory) {
-    const children = await readAllDirectoryEntries(entry);
+    if (depth >= MAX_DROP_DEPTH) return;
+    const remaining = Math.max(0, MAX_DROP_FILES - Math.max(state.files, out.length));
+    if (remaining === 0) return;
+    const children = await readAllDirectoryEntries(entry, remaining);
     const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (children.length === 0) {
+      if (out.length >= MAX_DROP_FILES) return;
       out.push({
         isDir: true,
         file: null,
@@ -55,26 +69,30 @@ async function walkEntry(entry, prefix, topLevel, isTopDir, out) {
       return;
     }
     for (const child of children) {
-      await walkEntry(child, nextPrefix, topLevel, true, out);
+      if (state.files >= MAX_DROP_FILES || out.length >= MAX_DROP_FILES) break;
+      await walkEntry(child, nextPrefix, topLevel, true, out, depth + 1, state);
     }
   }
 }
 
-async function collectDroppedItems(entries, fallbackFiles) {
+export async function collectDroppedItems(entries, fallbackFiles) {
   const items = [];
   const topLevelNames = [];
+  const state = { files: 0 };
   if (entries.length > 0) {
     for (const entry of entries) {
+      if (state.files >= MAX_DROP_FILES || items.length >= MAX_DROP_FILES) break;
       const name = entry.name || 'file';
       const isDir = Boolean(entry.isDirectory);
       topLevelNames.push({ name, isDir });
-      await walkEntry(entry, '', name, isDir, items);
+      await walkEntry(entry, '', name, isDir, items, 0, state);
     }
     return { items, topLevelNames };
   }
 
   const seenTop = new Set();
   for (const file of fallbackFiles) {
+    if (items.length >= MAX_DROP_FILES) break;
     const relPath = file.webkitRelativePath || file.name || 'file';
     const slash = relPath.indexOf('/');
     const isTopDir = slash > 0;
@@ -371,6 +389,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     });
     if (displayId) params.set('display', displayId);
     const res = await fetch('/api/drop-target?' + params.toString(), {
+      method: 'POST',
       cache: 'no-store',
       signal,
     });

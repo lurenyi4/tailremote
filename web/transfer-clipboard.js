@@ -174,6 +174,7 @@ export function installClipboard({
 
   function resetClipboardState(nextKey = null) {
     lastSessionKey = nextKey;
+    lastLocalSig = null;
     remoteClipboardVersion++;
     remoteOwnsClipboard = false;
     leftSinceRemoteOwnership = false;

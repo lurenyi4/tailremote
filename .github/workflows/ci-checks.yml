@@ -8,6 +8,8 @@ on:
       - 'web/**'
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
+      - 'scripts/requirements-zopfli.txt'
+      - 'scripts/web-minify-tools/**'
       - 'tests/*.test.mjs'
       - 'tests/web_smoke.py'
       - 'tests/e2e/smoke/*'
@@ -25,6 +27,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  ESBUILD_VERSION: '0.28.2'
+  TERSER_VERSION: '5.44.1'
 
 concurrency:
   group: ci-checks-${{ github.ref }}
@@ -93,9 +99,12 @@ jobs:
               .github/workflows/ci-checks.yml)
                 set_all_true
                 ;;
-              web/*|scripts/minify-web*|scripts/minify_web_assets.py)
+              web/*|scripts/minify-web*|scripts/minify_web_assets.py|scripts/web-minify-tools/*)
                 web=true
                 linux=true
+                macos=true
+                ;;
+              scripts/requirements-zopfli.txt)
                 macos=true
                 ;;
               tests/*.test.mjs|tests/web_smoke.py|tests/e2e/smoke/*|tests/e2e/datachannel-recovery.test.mjs)
@@ -135,8 +144,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Install pinned web minifiers
-        run: npm install -g --ignore-scripts esbuild@0.28.2 terser@5.44.1
+      - name: Install hash-pinned web minifiers
+        run: |
+          set -euo pipefail
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          mkdir -p "$ESBUILD_DIR"
+          cp scripts/web-minify-tools/package.json scripts/web-minify-tools/package-lock.json "$ESBUILD_DIR/"
+          npm ci --prefix "$ESBUILD_DIR" --ignore-scripts --no-audit --no-fund
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/linux-x64/bin/esbuild"
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          TERSER_BIN="$ESBUILD_DIR/node_modules/.bin/terser"
+          [[ -x "$TERSER_BIN" ]] || { echo "::error::Pinned terser binary not found at $TERSER_BIN"; exit 1; }
+          ACTUAL_TERSER="$("$TERSER_BIN" --version)"
+          [[ "$ACTUAL_TERSER" == "terser ${TERSER_VERSION}" ]] || { echo "::error::Expected terser ${TERSER_VERSION}, got ${ACTUAL_TERSER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$TERSER_BIN" >> "$GITHUB_ENV"
 
       - name: Check web minifier
         run: python3 scripts/minify-web.py --check
@@ -187,7 +211,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36 # archlinux:base-devel
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -251,14 +275,17 @@ jobs:
           ctest --test-dir build-linux --output-on-failure
 
       - name: Package and verify .deb
+        env:
+          DEB_ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           ldd build-linux/tailremote
           ./linux/packaging/deb/build-deb.sh \
             --binary build-linux/tailremote \
             --version 0.0.0-ci \
-            --arch "${{ matrix.arch }}" \
+            --arch "$DEB_ARCH" \
             --out-dir dist
-          DEB="dist/tailremote_0.0.0-ci_${{ matrix.arch }}.deb"
+          DEB="dist/tailremote_0.0.0-ci_${DEB_ARCH}.deb"
           dpkg-deb --info "$DEB"
           dpkg-deb --contents "$DEB"
 

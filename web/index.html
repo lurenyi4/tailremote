@@ -11,6 +11,7 @@
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" href="/icon-180.png" />
     <link rel="stylesheet" href="/style.css" />
+    <link rel="preload" as="script" href="/boot.js" />
     <link rel="modulepreload" href="/app.js" />
     <link rel="modulepreload" href="/api.js" />
     <link rel="modulepreload" href="/codec.js" />
@@ -32,17 +33,7 @@
     <link rel="modulepreload" href="/transfer-clipboard.js" />
     <link rel="modulepreload" href="/transfer-queue.js" />
     <link rel="modulepreload" href="/zoom.js" />
-    <script>
-      if (location.search.includes('token=')) {
-        const u = new URL(location.href);
-        u.searchParams.delete('token');
-        history.replaceState(null, '', u.pathname + u.search + u.hash);
-      }
-      if (!window.__trInitialStatus) {
-        window.__trStatusFetch = fetch('/api/status', { cache: 'no-store' });
-        window.__trStatusFetch.catch(() => {});
-      }
-    </script>
+    <script src="/boot.js" defer></script>
     <script type="module" src="/app.js"></script>
   </head>
   <body class="view-mode">

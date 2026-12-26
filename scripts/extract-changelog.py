@@ -11,8 +11,13 @@ import re
 import sys
 
 
+_SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+
+
 def extract(text: str, version: str) -> str:
     ver = version.lstrip("v")
+    if not _SEMVER_RE.match(ver) or ".." in ver:
+        raise ValueError(f"Invalid version {version!r}: expected semver (e.g. 1.2.3)")
     pattern = re.compile(
         rf"^## v{re.escape(ver)}(?:\s+\([^)]+\))?\s*$",
         re.MULTILINE,

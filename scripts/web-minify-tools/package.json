@@ -1,0 +1,9 @@
+{
+  "name": "tailremote-web-minify-tools",
+  "private": true,
+  "description": "Pinned web asset minifiers for TailRemote CI and release builds",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "terser": "5.44.1"
+  }
+}

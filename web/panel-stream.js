@@ -3,6 +3,23 @@ import { copyTextToClipboard } from './clipboard-data.js';
 import { t } from './i18n.js';
 import { canSwapCtrlCmd } from './input.js';
 
+export function redactToken(input) {
+  return String(input ?? '')
+    .replace(/\btoken=[^\s&'"`,;)\]]+/gi, 'token=<redacted>')
+    .replace(/\b(tr_direct|tr_auth)=[^\s&'"`,;)\]]+/gi, '$1=<redacted>')
+    .replace(/\bX-TailRemote-Local\s*:\s*[^\s'"`,;)\]]+/gi, 'X-TailRemote-Local: <redacted>')
+    .replace(/\/[tT]\/[A-Za-z0-9-]+(?=$|[/?#\s&'"`,;)\]])/g, '/T/<redacted>')
+    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net\b/gi, '<redacted>.ts.net')
+    .replace(
+      /(?<![0-9.])(?:10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|169\.254(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2})(?![0-9.])/g,
+      '<redacted-ip>',
+    )
+    .replace(
+      /(?<![0-9a-fA-F:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f]*:[0-9a-f:]*(?:%[A-Za-z0-9_.-]+)?(?![0-9a-fA-F:])/gi,
+      '<redacted-ip>',
+    );
+}
+
 export function formatNetworkPath(path) {
   if (!path) return '';
   if (path === 'direct') return 'Direct';
@@ -139,8 +156,8 @@ export function renderStreamPanel({
   relayFixBtn.onclick = async () => {
     const path = formatNetworkPath(lastNetworkPath) || 'DERP';
     const detail = lastRttText ? ' (' + lastRttText + ')' : '';
-    const host = getHost().name || 'this host';
-    const prompt = t('panel.relayFixPrompt', { path, detail, host });
+    const host = redactToken(getHost()?.name || 'this host');
+    const prompt = redactToken(t('panel.relayFixPrompt', { path, detail, host }));
     await copyTextToClipboard(prompt);
     relayFixBtn.textContent = t('panel.relayFixCopied');
     clearTimeout(relayCopyTimer);

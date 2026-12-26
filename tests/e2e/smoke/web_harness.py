@@ -295,8 +295,37 @@ class SmokeHTTPHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
-        if path.startswith("/display/"):
-            self.path = "/index.html"
+        if path == "/" or path == "/index.html" or path.startswith("/display/"):
+            html_path = Path(self.directory) / "index.html"
+            html = html_path.read_text(encoding="utf-8")
+            initial_status = self.race_hooks.get("inline_initial_status")
+            if initial_status is not None:
+                safe_json = (
+                    json.dumps(initial_status)
+                    .replace("<", "\\u003c")
+                    .replace(">", "\\u003e")
+                    .replace("&", "\\u0026")
+                )
+                tag = f'<script type="application/json" id="tr-initial-status">{safe_json}</script>'
+                pos = html.find("</head>")
+                if pos != -1:
+                    html = html[:pos] + tag + html[pos:]
+            body = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            )
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         super().do_GET()
 
     def do_POST(self) -> None:

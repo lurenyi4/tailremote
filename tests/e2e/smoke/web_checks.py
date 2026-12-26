@@ -674,6 +674,12 @@ def run_folder_drop_error_check(
                     const url = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
                     if (url.includes('/api/files/upload')) window.__dropUploadCount += 1;
                     if (url.includes('/api/drop-target')) {
+                      const method = String(args[1]?.method || 'GET').toUpperCase();
+                      window.__dropTargetMethods = window.__dropTargetMethods || [];
+                      window.__dropTargetMethods.push(method);
+                      if (method !== 'POST') {
+                        return Promise.resolve(new Response('Method Not Allowed', { status: 405 }));
+                      }
                       return Promise.resolve(new Response(JSON.stringify({ kind: 'downloads' }), {
                         status: 200, headers: { 'Content-Type': 'application/json' },
                       }));

@@ -755,6 +755,43 @@ def main() -> int:
                 if result != {"ids": [primary, "copyForAI"], "sameRow": True, "ordered": True, "blue": "rgb(37, 99, 235)"}:
                     raise RuntimeError(f"Overlay recovery layout failed: {result!r}")
 
+            # Verify strict-CSP boot.js JSON initial status island, ?token= stripping, and same-origin /i18n/ja.json
+            race_hooks["inline_initial_status"] = {
+                "name": "csp-initial-host",
+                "platform": "darwin",
+                "screenRecording": True,
+                "accessibility": True,
+                "virtualDisplays": True,
+                "sameDevice": False,
+                "displays": [],
+                "language": "en",
+                "update": None,
+            }
+            try:
+                cdp.call("Page.navigate", {"url": f"http://127.0.0.1:{port}/?token=SECRET123&codec=h264"}, session_id=session_id)
+                wait_until(
+                    lambda: cdp.evaluate(
+                        "document.readyState === 'complete' && location.search === '?codec=h264' && "
+                        "!document.getElementById('tr-initial-status') && "
+                        "Boolean(document.getElementById('addVirtualButton') && !document.getElementById('addVirtualButton').hidden)",
+                        session_id,
+                    ),
+                    "Timed out verifying strict-CSP boot.js JSON initial status & ?token= stripping",
+                )
+                i18n_check = cdp.evaluate(
+                    """(async () => {
+                      const res = await fetch('/i18n/ja.json', { credentials: 'same-origin', referrerPolicy: 'no-referrer' });
+                      if (!res.ok) return { ok: false, status: res.status };
+                      const pack = await res.json();
+                      return { ok: typeof pack['conn.connect'] === 'string' && pack['conn.connect'].length > 0 };
+                    })()""",
+                    session_id,
+                )
+                if not i18n_check or not i18n_check.get("ok"):
+                    raise RuntimeError(f"Bundled same-origin /i18n/ja.json check failed: {i18n_check!r}")
+            finally:
+                race_hooks.pop("inline_initial_status", None)
+
             cdp.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", session_id)
             cdp.call("Page.navigate", {"url": "about:blank"}, session_id=session_id)
 

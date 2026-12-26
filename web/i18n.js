@@ -13,7 +13,7 @@ export const SUPPORTED_LOCALES = [
 ];
 
 const SUPPORTED_SET = new Set(SUPPORTED_LOCALES);
-const DEFAULT_CDN_BASE = 'https://dl.tailremote.com/i18n';
+const DEFAULT_I18N_BASE = '/i18n';
 const DEFAULT_FETCH_TIMEOUT_MS = 4000;
 const STORAGE_PREFIX = 'tailremote.i18n.';
 
@@ -246,9 +246,12 @@ function writeCachedPack(lang, pack) {
 function resolveBaseUrl() {
   const custom = typeof globalThis !== 'undefined' ? globalThis.__TAILREMOTE_I18N_BASE__ : null;
   if (typeof custom === 'string' && custom.trim()) {
-    return custom.trim().replace(/\/+$/, '');
+    const trimmed = custom.trim().replace(/\/+$/, '');
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+      return trimmed;
+    }
   }
-  return DEFAULT_CDN_BASE;
+  return DEFAULT_I18N_BASE;
 }
 
 function resolveTimeoutMs() {
@@ -260,7 +263,7 @@ function fetchPack(lang) {
   if (typeof fetch !== 'function') return Promise.resolve(null);
   const existing = inFlight.get(lang);
   if (existing) return existing;
-  const url = resolveBaseUrl() + '/' + encodeURIComponent(lang) + '.json?v=' + encodeURIComponent(I18N_VERSION);
+  const url = `${resolveBaseUrl()}/${encodeURIComponent(lang)}.json?v=${encodeURIComponent(I18N_VERSION)}`;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   let timer = null;
   const promise = (async () => {
@@ -268,7 +271,12 @@ function fetchPack(lang) {
       if (controller) {
         timer = setTimeout(() => controller.abort(), resolveTimeoutMs());
       }
-      const res = await fetch(url, controller ? { signal: controller.signal } : undefined);
+      const fetchOptions = {
+        credentials: 'same-origin',
+        referrerPolicy: 'no-referrer',
+      };
+      if (controller) fetchOptions.signal = controller.signal;
+      const res = await fetch(url, fetchOptions);
       if (!res || !res.ok) return null;
       return validatePack(await res.json());
     } catch {
