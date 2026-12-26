@@ -111,6 +111,12 @@ void tailrtc_set_prefer_h265_main10(tailrtc_t *rtc, int enabled);
 void tailrtc_set_tailscale_only(tailrtc_t *rtc, int enabled);
 
 /*
+ * Restricts accepted remote ICE/DTLS/SRTP packets to a specific peer IP string
+ * (IPv4 or IPv6; pass NULL or "" to clear). Call before tailrtc_handle_offer().
+ */
+void tailrtc_set_allowed_peer_ip(tailrtc_t *rtc, const char *peer_ip);
+
+/*
  * Updates BWE bitrate bounds (thread-safe). Pass 0 for min_bps to keep default (300 kbps).
  */
 void tailrtc_set_bitrate_limits(tailrtc_t *rtc, uint32_t min_bps, uint32_t max_bps);

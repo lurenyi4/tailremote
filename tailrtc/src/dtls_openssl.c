@@ -353,6 +353,9 @@ int tailrtc_dtls_start(tailrtc_dtls_t *dtls,
 
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, dtls_verify_cb);
     SSL_CTX_set_options(ctx, SSL_OP_NO_QUERY_MTU);
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
+#endif
 
     SSL *ssl = SSL_new(ctx);
     if (!ssl) {
@@ -371,6 +374,9 @@ int tailrtc_dtls_start(tailrtc_dtls_t *dtls,
     SSL_set_bio(ssl, bio, bio);
 
     SSL_set_options(ssl, SSL_OP_NO_QUERY_MTU);
+#ifdef SSL_OP_NO_RENEGOTIATION
+    SSL_set_options(ssl, SSL_OP_NO_RENEGOTIATION);
+#endif
     DTLS_set_link_mtu(ssl, 1200);
     DTLS_set_timer_cb(ssl, dtls_timer_cb);
 

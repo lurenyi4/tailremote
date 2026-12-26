@@ -139,6 +139,7 @@ else()
 endif()
 
 if(UNIX AND NOT APPLE)
+    target_compile_definitions(tailrtc PRIVATE _GNU_SOURCE)
     target_link_libraries(tailrtc PUBLIC pthread m)
 elseif(APPLE)
     target_link_libraries(tailrtc PUBLIC pthread "-framework Security" "-framework CoreFoundation")

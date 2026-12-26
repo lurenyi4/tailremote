@@ -518,6 +518,12 @@ int main(void)
     /* Scenario 8: Dual-stack candidate emission and IPv4-only socket filtering */
     run_ipv4_only_socket_candidate_filter_scenario();
 
+    /* Scenario 9: Allowed peer IP enforcement, v4-mapped normalization, and port-only migration */
+    run_allowed_peer_ip_scenario();
+
+    /* Scenario 10: Specific local IP rebinding and dual-stack IP_PKTINFO/IPV6_RECVPKTINFO filtering */
+    run_local_bind_and_pktinfo_scenario();
+
     printf("test_session: PASS\n");
     return 0;
 }

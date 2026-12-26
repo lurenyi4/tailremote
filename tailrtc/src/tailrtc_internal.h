@@ -1,6 +1,13 @@
 #ifndef TAILRTC_INTERNAL_H
 #define TAILRTC_INTERNAL_H
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(__APPLE_USE_RFC_3542)
+#define __APPLE_USE_RFC_3542 1
+#endif
+
 #include "tailrtc.h"
 
 #include <stdatomic.h>
@@ -496,18 +503,32 @@ typedef struct tailrtc_rtp_hist_entry_s {
     uint8_t data[TAILRTC_SLAB_SLOT_SIZE];
 } tailrtc_rtp_hist_entry_t;
 
+typedef struct tailrtc_ip_addr_s {
+    int family;        /* 0 = unset, AF_INET = IPv4, AF_INET6 = pure IPv6 */
+    uint8_t bytes[16]; /* 4 bytes for AF_INET, 16 bytes for AF_INET6 */
+} tailrtc_ip_addr_t;
+
 struct tailrtc_s {
     tailrtc_config_t config;
 
     tailrtc_sock_t sock;
     int is_dual_stack;
+    int is_ipv6_only;
+    int bound_specific_ip;
+    tailrtc_ip_addr_t bound_ip;
+    int verify_local_dest_ip;
+    tailrtc_ip_addr_t allowed_local_ips[TAILRTC_MAX_CANDIDATES];
+    size_t allowed_local_ip_count;
     uint16_t local_port;
 #if defined(_WIN32)
     tailrtc_sock_t wake_sock;
+    LPFN_WSARECVMSG wsarecvmsg_fn;
 #else
     int wake_pipe[2];
 #endif
     _Atomic int tailscale_only;
+    _Atomic int allowed_peer_ip_mode; /* 0 = unset, 1 = IPv4, 2 = IPv6, -1 = invalid (fail closed) */
+    uint8_t allowed_peer_ip_bytes[16];
 
     char local_ufrag[16];
     char local_pwd[32];
@@ -641,9 +662,20 @@ int tailrtc_hmac_sha256(const uint8_t *key, size_t key_len,
                         uint8_t out[32]);
 /* Core session resources (tailrtc.c) */
 void tailrtc_free_resources(tailrtc_t *rtc);
+int tailrtc_rebind_socket_to_ip(tailrtc_t *rtc, const tailrtc_ip_addr_t *ip);
+int tailrtc_enable_local_dest_ip_filter(tailrtc_t *rtc,
+                                        const tailrtc_ip_addr_t *ips,
+                                        size_t count);
 
 /* Transport & I/O loop (tailrtc_transport.c) */
+int tailrtc_parse_ip_addr(const char *ip_str, tailrtc_ip_addr_t *out);
+int tailrtc_sockaddr_to_ip_addr(const struct sockaddr_storage *ss, tailrtc_ip_addr_t *out);
+int tailrtc_ip_addr_eq(const tailrtc_ip_addr_t *a, const tailrtc_ip_addr_t *b);
+int tailrtc_is_tailscale_ip_addr(const tailrtc_ip_addr_t *ip);
 int tailrtc_is_tailscale_sockaddr(const struct sockaddr_storage *ss);
+int tailrtc_is_allowed_peer_sockaddr(const tailrtc_t *rtc, const struct sockaddr_storage *ss);
+int tailrtc_is_allowed_local_ip(const tailrtc_t *rtc, const tailrtc_ip_addr_t *ip);
+int tailrtc_sockaddr_ip_eq(const struct sockaddr_storage *a, const struct sockaddr_storage *b);
 int tailrtc_normalize_peer_addr(const tailrtc_t *rtc,
                                 const struct sockaddr_storage *in,
                                 struct sockaddr_storage *out,

@@ -401,6 +401,15 @@ const char *tailrtc_dtls_fingerprint(const tailrtc_dtls_t *dtls)
     return dtls ? dtls->local_fp : "";
 }
 
+static int dtls_ct_memeq(const uint8_t *a, const uint8_t *b, size_t len)
+{
+    volatile uint8_t diff = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
 int tailrtc_dtls_start(tailrtc_dtls_t *dtls,
                        int is_server,
                        const char *expected_remote_fp,
@@ -411,6 +420,15 @@ int tailrtc_dtls_start(tailrtc_dtls_t *dtls,
         return -1;
     }
 
+    mbedtls_platform_zeroize(dtls->master_secret, sizeof(dtls->master_secret));
+    mbedtls_platform_zeroize(dtls->randbytes, sizeof(dtls->randbytes));
+    mbedtls_platform_zeroize(dtls->pending_tx, sizeof(dtls->pending_tx));
+    mbedtls_ssl_free(&dtls->ssl);
+    mbedtls_ssl_config_free(&dtls->conf);
+    mbedtls_ssl_init(&dtls->ssl);
+    mbedtls_ssl_config_init(&dtls->conf);
+
+    dtls->started = 0;
     dtls->is_server = is_server ? 1 : 0;
     dtls->send_cb = send_cb;
     dtls->send_ctx = send_ctx;
@@ -513,8 +531,11 @@ static int dtls_step_handshake(tailrtc_dtls_t *dtls, tailrtc_srtp_keys_t *out_ke
     }
     char actual_fp[96];
     if (format_sha256_fp(peer_cert->raw.p, peer_cert->raw.len, actual_fp) != 0 ||
-        dtls->expected_remote_fp[0] == '\0' ||
-        strcmp(actual_fp, dtls->expected_remote_fp) != 0) {
+        strlen(actual_fp) != 95u ||
+        strlen(dtls->expected_remote_fp) != 95u ||
+        !dtls_ct_memeq((const uint8_t *)actual_fp,
+                       (const uint8_t *)dtls->expected_remote_fp,
+                       95u)) {
         dtls->failed = 1;
         mbedtls_platform_zeroize(dtls->master_secret, sizeof(dtls->master_secret));
         return -4;

@@ -234,6 +234,7 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
     tailrtc_slab_init(&rtc->tx_slab);
 
     atomic_init(&rtc->tailscale_only, rtc->config.tailscale_only ? 1 : 0);
+    atomic_init(&rtc->allowed_peer_ip_mode, 0);
     atomic_init(&rtc->srtp, NULL);
     atomic_init(&rtc->peer_max_dc_msg_size, 65536u);
     atomic_init(&rtc->audio_head, 0);
@@ -443,6 +444,248 @@ void tailrtc_set_tailscale_only(tailrtc_t *rtc, int enabled)
     atomic_store_explicit(&rtc->tailscale_only, v, memory_order_release);
 }
 
+void tailrtc_set_allowed_peer_ip(tailrtc_t *rtc, const char *peer_ip)
+{
+    if (!rtc || rtc->io_thread_started) {
+        return;
+    }
+    if (!peer_ip || peer_ip[0] == '\0') {
+        memset(rtc->allowed_peer_ip_bytes, 0, sizeof(rtc->allowed_peer_ip_bytes));
+        atomic_store_explicit(&rtc->allowed_peer_ip_mode, 0, memory_order_release);
+        return;
+    }
+    tailrtc_ip_addr_t parsed;
+    if (tailrtc_parse_ip_addr(peer_ip, &parsed) != 0) {
+        /* Unparseable non-empty peer IP: fail closed so no packets are accepted. */
+        memset(rtc->allowed_peer_ip_bytes, 0, sizeof(rtc->allowed_peer_ip_bytes));
+        atomic_store_explicit(&rtc->allowed_peer_ip_mode, -1, memory_order_release);
+        return;
+    }
+    memcpy(rtc->allowed_peer_ip_bytes, parsed.bytes, sizeof(rtc->allowed_peer_ip_bytes));
+    int mode = (parsed.family == AF_INET) ? 1 : 2;
+    atomic_store_explicit(&rtc->allowed_peer_ip_mode, mode, memory_order_release);
+}
+
+int tailrtc_rebind_socket_to_ip(tailrtc_t *rtc, const tailrtc_ip_addr_t *ip)
+{
+    if (!rtc || !ip || rtc->io_thread_started) {
+        return -1;
+    }
+
+    tailrtc_sock_t new_sock = TAILRTC_INVALID_SOCK;
+    uint16_t new_port = 0;
+    int new_is_ipv6_only = 0;
+
+    if (ip->family == AF_INET) {
+        new_sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (!tailrtc_sock_is_valid(new_sock)) {
+            return -1;
+        }
+        struct sockaddr_in bind4;
+        memset(&bind4, 0, sizeof(bind4));
+        bind4.sin_family = AF_INET;
+        memcpy(&bind4.sin_addr.s_addr, ip->bytes, 4u);
+        bind4.sin_port = 0;
+        if (bind(new_sock, (struct sockaddr *)&bind4, sizeof(bind4)) != 0) {
+            tailrtc_sock_close(new_sock);
+            return -1;
+        }
+        socklen_t alen4 = sizeof(bind4);
+        if (getsockname(new_sock, (struct sockaddr *)&bind4, &alen4) != 0) {
+            tailrtc_sock_close(new_sock);
+            return -1;
+        }
+        new_port = ntohs(bind4.sin_port);
+        new_is_ipv6_only = 0;
+    } else if (ip->family == AF_INET6) {
+        new_sock = socket(AF_INET6, SOCK_DGRAM, 0);
+        if (!tailrtc_sock_is_valid(new_sock)) {
+            return -1;
+        }
+        int v6only = 1;
+        if (tailrtc_setsockopt(new_sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) != 0) {
+            tailrtc_sock_close(new_sock);
+            return -1;
+        }
+        struct sockaddr_in6 bind6;
+        memset(&bind6, 0, sizeof(bind6));
+        bind6.sin6_family = AF_INET6;
+        memcpy(bind6.sin6_addr.s6_addr, ip->bytes, 16u);
+        bind6.sin6_port = 0;
+        if (bind(new_sock, (struct sockaddr *)&bind6, sizeof(bind6)) != 0) {
+            tailrtc_sock_close(new_sock);
+            return -1;
+        }
+        socklen_t alen6 = sizeof(bind6);
+        if (getsockname(new_sock, (struct sockaddr *)&bind6, &alen6) != 0) {
+            tailrtc_sock_close(new_sock);
+            return -1;
+        }
+        new_port = ntohs(bind6.sin6_port);
+        new_is_ipv6_only = 1;
+    } else {
+        return -1;
+    }
+
+    set_nonblocking(new_sock);
+    disable_udp_connreset(new_sock);
+    int buf_sz = 1024 * 1024;
+    (void)tailrtc_setsockopt(new_sock, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+    (void)tailrtc_setsockopt(new_sock, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+
+    if (tailrtc_sock_is_valid(rtc->sock)) {
+        tailrtc_sock_close(rtc->sock);
+    }
+    rtc->sock = new_sock;
+    rtc->local_port = new_port;
+    rtc->is_dual_stack = 0;
+    rtc->is_ipv6_only = new_is_ipv6_only;
+    rtc->bound_specific_ip = 1;
+    rtc->bound_ip = *ip;
+    rtc->verify_local_dest_ip = 0;
+    rtc->allowed_local_ips[0] = *ip;
+    rtc->allowed_local_ip_count = 1u;
+#if defined(_WIN32)
+    rtc->wsarecvmsg_fn = NULL;
+#endif
+    return 0;
+}
+
+int tailrtc_enable_local_dest_ip_filter(tailrtc_t *rtc,
+                                        const tailrtc_ip_addr_t *ips,
+                                        size_t count)
+{
+    if (!rtc || !ips || count == 0u || rtc->io_thread_started || !tailrtc_sock_is_valid(rtc->sock)) {
+        return -1;
+    }
+    size_t n = count < TAILRTC_MAX_CANDIDATES ? count : TAILRTC_MAX_CANDIDATES;
+    memcpy(rtc->allowed_local_ips, ips, n * sizeof(ips[0]));
+    rtc->allowed_local_ip_count = n;
+    rtc->verify_local_dest_ip = 1;
+
+#if defined(_WIN32)
+    DWORD one = 1;
+    int ok_v4 = 0;
+    int ok_v6 = 0;
+    if (rtc->is_dual_stack || rtc->is_ipv6_only) {
+        ok_v6 = (tailrtc_setsockopt(rtc->sock, IPPROTO_IPV6, IPV6_PKTINFO, &one, sizeof(one)) == 0);
+    }
+    if (rtc->is_dual_stack || !rtc->is_ipv6_only) {
+        ok_v4 = (tailrtc_setsockopt(rtc->sock, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) == 0);
+    }
+    if (!rtc->wsarecvmsg_fn) {
+        GUID guid = WSAID_WSARECVMSG;
+        DWORD bytes = 0;
+        LPFN_WSARECVMSG fn = NULL;
+        if (WSAIoctl(rtc->sock, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                     &guid, sizeof(guid), &fn, sizeof(fn),
+                     &bytes, NULL, NULL) == 0) {
+            rtc->wsarecvmsg_fn = fn;
+        }
+    }
+    if (!rtc->wsarecvmsg_fn ||
+        (rtc->is_ipv6_only && !ok_v6) ||
+        (!rtc->is_dual_stack && !rtc->is_ipv6_only && !ok_v4) ||
+        (rtc->is_dual_stack && !ok_v6 && !ok_v4)) {
+        return -1;
+    }
+    return 0;
+#else
+    int one = 1;
+    int ok_v4 = 0;
+    int ok_v6 = 0;
+    if (rtc->is_dual_stack || rtc->is_ipv6_only) {
+#ifdef IPV6_RECVPKTINFO
+        ok_v6 = (tailrtc_setsockopt(rtc->sock, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one)) == 0);
+#endif
+    }
+    if (rtc->is_dual_stack || !rtc->is_ipv6_only) {
+#ifdef IP_PKTINFO
+        ok_v4 = (tailrtc_setsockopt(rtc->sock, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) == 0);
+#endif
+#ifdef IP_RECVDSTADDR
+        if (!ok_v4 && !rtc->is_dual_stack) {
+            ok_v4 = (tailrtc_setsockopt(rtc->sock, IPPROTO_IP, IP_RECVDSTADDR, &one, sizeof(one)) == 0);
+        }
+#endif
+    }
+    if ((rtc->is_ipv6_only && !ok_v6) ||
+        (!rtc->is_dual_stack && !rtc->is_ipv6_only && !ok_v4) ||
+        (rtc->is_dual_stack && !ok_v6 && !ok_v4)) {
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+static void configure_tailscale_socket(tailrtc_t *rtc,
+                                       const char *const *host_ips,
+                                       size_t host_ip_count)
+{
+    if (!rtc || !host_ips || host_ip_count == 0u || rtc->io_thread_started) {
+        return;
+    }
+
+    tailrtc_ip_addr_t ts_ips[TAILRTC_MAX_CANDIDATES];
+    size_t ts_count = 0u;
+    for (size_t i = 0; i < host_ip_count && ts_count < TAILRTC_MAX_CANDIDATES; i++) {
+        tailrtc_ip_addr_t ip;
+        if (tailrtc_parse_ip_addr(host_ips[i], &ip) != 0 || !tailrtc_is_tailscale_ip_addr(&ip)) {
+            continue;
+        }
+        int dup = 0;
+        for (size_t j = 0; j < ts_count; j++) {
+            if (tailrtc_ip_addr_eq(&ts_ips[j], &ip)) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            ts_ips[ts_count++] = ip;
+        }
+    }
+    if (ts_count == 0u) {
+        return;
+    }
+
+    tailrtc_ip_addr_t target_ips[TAILRTC_MAX_CANDIDATES];
+    size_t target_count = 0u;
+    int peer_mode = atomic_load_explicit(&rtc->allowed_peer_ip_mode, memory_order_acquire);
+    int peer_family = (peer_mode == 1) ? AF_INET : ((peer_mode == 2) ? AF_INET6 : 0);
+    if (peer_family != 0) {
+        for (size_t i = 0; i < ts_count; i++) {
+            if (ts_ips[i].family == peer_family) {
+                target_ips[target_count++] = ts_ips[i];
+            }
+        }
+    }
+    if (target_count == 0u) {
+        for (size_t i = 0; i < ts_count; i++) {
+            target_ips[target_count++] = ts_ips[i];
+        }
+    }
+
+    if (!rtc->is_dual_stack && !rtc->is_ipv6_only) {
+        tailrtc_ip_addr_t v4_ips[TAILRTC_MAX_CANDIDATES];
+        size_t v4_count = 0u;
+        for (size_t i = 0; i < target_count; i++) {
+            if (target_ips[i].family == AF_INET) {
+                v4_ips[v4_count++] = target_ips[i];
+            }
+        }
+        if (v4_count > 0u) {
+            memcpy(target_ips, v4_ips, v4_count * sizeof(v4_ips[0]));
+            target_count = v4_count;
+        }
+    }
+
+    if (target_count == 1u && tailrtc_rebind_socket_to_ip(rtc, &target_ips[0]) == 0) {
+        return;
+    }
+
+    (void)tailrtc_enable_local_dest_ip_filter(rtc, target_ips, target_count);
+}
+
 void tailrtc_set_bitrate_limits(tailrtc_t *rtc, uint32_t min_bps, uint32_t max_bps)
 {
     if (!rtc) {
@@ -468,13 +711,30 @@ static int generate_session_answer(const tailrtc_t *rtc,
                                    size_t answer_cap)
 {
     const char *filtered_ips[TAILRTC_MAX_CANDIDATES];
-    if (!rtc->is_dual_stack) {
+    if (rtc->bound_specific_ip || rtc->verify_local_dest_ip || rtc->is_ipv6_only || !rtc->is_dual_stack) {
         size_t n = 0;
         for (size_t i = 0; i < host_ip_count && n < TAILRTC_MAX_CANDIDATES; i++) {
-            struct in_addr a4;
-            if (host_ips[i] && inet_pton(AF_INET, host_ips[i], &a4) == 1) {
-                filtered_ips[n++] = host_ips[i];
+            tailrtc_ip_addr_t ip;
+            if (!host_ips[i] || tailrtc_parse_ip_addr(host_ips[i], &ip) != 0) {
+                continue;
             }
+            if (rtc->bound_specific_ip && !tailrtc_ip_addr_eq(&ip, &rtc->bound_ip)) {
+                continue;
+            }
+            if (!rtc->bound_specific_ip && rtc->verify_local_dest_ip &&
+                rtc->allowed_local_ip_count > 0u && !tailrtc_is_allowed_local_ip(rtc, &ip)) {
+                continue;
+            }
+            if (rtc->is_ipv6_only) {
+                if (ip.family != AF_INET6) {
+                    continue;
+                }
+            } else if (!rtc->is_dual_stack) {
+                if (ip.family != AF_INET) {
+                    continue;
+                }
+            }
+            filtered_ips[n++] = host_ips[i];
         }
         if (n == 0) {
             return -1;
@@ -535,6 +795,13 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
 #endif
 
     int tailscale_only = atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire);
+    if (tailscale_only) {
+        /* Bind specifically to the local Tailscale IP (or enforce local destination IP
+         * verification via IP_PKTINFO/IPV6_RECVPKTINFO for dual-stack) BEFORE normalizing
+         * remote candidates and generating the SDP answer so local_port stays accurate. */
+        configure_tailscale_socket(rtc, host_ips, host_ip_count);
+    }
+
     rtc->remote_candidate_count = 0;
     for (size_t i = 0; i < rtc->offer.candidate_count && rtc->remote_candidate_count < TAILRTC_MAX_CANDIDATES; i++) {
         struct sockaddr_storage raw;
@@ -555,6 +822,9 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
             continue;
         }
         if (tailscale_only && !tailrtc_is_tailscale_sockaddr(&raw)) {
+            continue;
+        }
+        if (!tailrtc_is_allowed_peer_sockaddr(rtc, &raw)) {
             continue;
         }
         struct sockaddr_storage norm;

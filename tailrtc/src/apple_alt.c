@@ -140,6 +140,7 @@ int mbedtls_aes_crypt_ctr(mbedtls_aes_context *ctx,
             CCCryptorStatus st = CCCryptorUpdate(ctx->enc, ctr_blocks, ks_bytes,
                                                  keystream, ks_bytes, &moved);
             if (st != kCCSuccess || moved != ks_bytes) {
+                mbedtls_platform_zeroize(keystream, sizeof(keystream));
                 return MBEDTLS_ERR_AES_BAD_INPUT_DATA;
             }
 
@@ -155,6 +156,7 @@ int mbedtls_aes_crypt_ctr(mbedtls_aes_context *ctx,
             output += chunk_len;
             length -= chunk_len;
         }
+        mbedtls_platform_zeroize(keystream, sizeof(keystream));
     }
     *nc_off = n;
     return 0;

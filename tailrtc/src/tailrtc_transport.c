@@ -18,30 +18,152 @@ static int is_tailscale_ipv4_be(uint32_t addr_be)
     return (ip_host & 0xFFC00000u) == 0x64400000u;
 }
 
-int tailrtc_is_tailscale_sockaddr(const struct sockaddr_storage *ss)
+int tailrtc_parse_ip_addr(const char *ip_str, tailrtc_ip_addr_t *out)
 {
-    if (!ss) {
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!ip_str || ip_str[0] == '\0') {
+        return -1;
+    }
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip_str, &a4) == 1) {
+        out->family = AF_INET;
+        memcpy(out->bytes, &a4.s_addr, 4u);
         return 0;
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, ip_str, &a6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            out->family = AF_INET;
+            memcpy(out->bytes, a6.s6_addr + 12, 4u);
+        } else {
+            out->family = AF_INET6;
+            memcpy(out->bytes, a6.s6_addr, 16u);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+int tailrtc_sockaddr_to_ip_addr(const struct sockaddr_storage *ss, tailrtc_ip_addr_t *out)
+{
+    if (!out) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!ss) {
+        return -1;
     }
     if (ss->ss_family == AF_INET) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)ss;
-        return is_tailscale_ipv4_be(sin->sin_addr.s_addr);
+        out->family = AF_INET;
+        memcpy(out->bytes, &sin->sin_addr.s_addr, 4u);
+        return 0;
     }
     if (ss->ss_family == AF_INET6) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ss;
-        const uint8_t *b = sin6->sin6_addr.s6_addr;
-        /* IPv4-mapped IPv6 ::ffff:100.64.0.0/106 */
         if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
-            uint32_t addr_be = 0;
-            memcpy(&addr_be, b + 12, 4);
-            return is_tailscale_ipv4_be(addr_be);
+            out->family = AF_INET;
+            memcpy(out->bytes, sin6->sin6_addr.s6_addr + 12, 4u);
+        } else {
+            out->family = AF_INET6;
+            memcpy(out->bytes, sin6->sin6_addr.s6_addr, 16u);
         }
-        /* Tailscale IPv6 ULA range: fd7a:115c:a1e0::/48 */
-        return (b[0] == 0xfdu && b[1] == 0x7au &&
-                b[2] == 0x11u && b[3] == 0x5cu &&
-                b[4] == 0xa1u && b[5] == 0xe0u);
+        return 0;
+    }
+    return -1;
+}
+
+int tailrtc_ip_addr_eq(const tailrtc_ip_addr_t *a, const tailrtc_ip_addr_t *b)
+{
+    if (!a || !b || a->family == 0 || a->family != b->family) {
+        return 0;
+    }
+    if (a->family == AF_INET) {
+        return memcmp(a->bytes, b->bytes, 4u) == 0;
+    }
+    if (a->family == AF_INET6) {
+        return memcmp(a->bytes, b->bytes, 16u) == 0;
     }
     return 0;
+}
+
+int tailrtc_is_tailscale_ip_addr(const tailrtc_ip_addr_t *ip)
+{
+    if (!ip) {
+        return 0;
+    }
+    if (ip->family == AF_INET) {
+        uint32_t addr_be = 0;
+        memcpy(&addr_be, ip->bytes, 4u);
+        return is_tailscale_ipv4_be(addr_be);
+    }
+    if (ip->family == AF_INET6) {
+        /* Tailscale IPv6 ULA range: fd7a:115c:a1e0::/48 */
+        return (ip->bytes[0] == 0xfdu && ip->bytes[1] == 0x7au &&
+                ip->bytes[2] == 0x11u && ip->bytes[3] == 0x5cu &&
+                ip->bytes[4] == 0xa1u && ip->bytes[5] == 0xe0u);
+    }
+    return 0;
+}
+
+int tailrtc_is_tailscale_sockaddr(const struct sockaddr_storage *ss)
+{
+    tailrtc_ip_addr_t ip;
+    if (tailrtc_sockaddr_to_ip_addr(ss, &ip) != 0) {
+        return 0;
+    }
+    return tailrtc_is_tailscale_ip_addr(&ip);
+}
+
+int tailrtc_is_allowed_peer_sockaddr(const tailrtc_t *rtc, const struct sockaddr_storage *ss)
+{
+    if (!rtc) {
+        return 0;
+    }
+    int mode = atomic_load_explicit(&rtc->allowed_peer_ip_mode, memory_order_acquire);
+    if (mode == 0) {
+        return 1;
+    }
+    if (mode < 0 || !ss) {
+        return 0;
+    }
+    tailrtc_ip_addr_t peer;
+    if (tailrtc_sockaddr_to_ip_addr(ss, &peer) != 0) {
+        return 0;
+    }
+    if (mode == 1) {
+        return peer.family == AF_INET && memcmp(peer.bytes, rtc->allowed_peer_ip_bytes, 4u) == 0;
+    }
+    if (mode == 2) {
+        return peer.family == AF_INET6 && memcmp(peer.bytes, rtc->allowed_peer_ip_bytes, 16u) == 0;
+    }
+    return 0;
+}
+
+int tailrtc_is_allowed_local_ip(const tailrtc_t *rtc, const tailrtc_ip_addr_t *ip)
+{
+    if (!rtc || !ip || ip->family == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < rtc->allowed_local_ip_count; i++) {
+        if (tailrtc_ip_addr_eq(&rtc->allowed_local_ips[i], ip)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int tailrtc_sockaddr_ip_eq(const struct sockaddr_storage *a, const struct sockaddr_storage *b)
+{
+    tailrtc_ip_addr_t ia, ib;
+    if (tailrtc_sockaddr_to_ip_addr(a, &ia) != 0 ||
+        tailrtc_sockaddr_to_ip_addr(b, &ib) != 0) {
+        return 0;
+    }
+    return tailrtc_ip_addr_eq(&ia, &ib);
 }
 
 int tailrtc_normalize_peer_addr(const tailrtc_t *rtc,
@@ -53,6 +175,17 @@ int tailrtc_normalize_peer_addr(const tailrtc_t *rtc,
         return -1;
     }
     memset(out, 0, sizeof(*out));
+    if (rtc->is_ipv6_only) {
+        if (in->ss_family == AF_INET6) {
+            const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)in;
+            if (!IN6_IS_ADDR_V4MAPPED(&sa6->sin6_addr)) {
+                memcpy(out, in, sizeof(struct sockaddr_in6));
+                *out_len = (socklen_t)sizeof(struct sockaddr_in6);
+                return 0;
+            }
+        }
+        return -1;
+    }
     if (rtc->is_dual_stack) {
         if (in->ss_family == AF_INET) {
             const struct sockaddr_in *sa4 = (const struct sockaddr_in *)in;
@@ -106,6 +239,14 @@ static int set_active_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer, 
         !tailrtc_is_tailscale_sockaddr(peer)) {
         return -1;
     }
+    if (!tailrtc_is_allowed_peer_sockaddr(rtc, peer)) {
+        return -1;
+    }
+    if (atomic_load_explicit(&rtc->allowed_peer_ip_mode, memory_order_acquire) != 0 &&
+        rtc->has_remote_addr &&
+        !tailrtc_sockaddr_ip_eq(&rtc->remote_addr, peer)) {
+        return -1;
+    }
     int peer_changed = (!rtc->has_remote_addr || !sockaddr_eq_storage(&rtc->remote_addr, peer));
     rtc->remote_addr = *peer;
     rtc->remote_addr_len = peer_len;
@@ -139,6 +280,12 @@ static int add_pending_peer(tailrtc_t *rtc, const struct sockaddr_storage *peer,
 {
     if (!rtc || !peer || peer_len == 0) return -1;
     if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) && !tailrtc_is_tailscale_sockaddr(peer)) return -1;
+    if (!tailrtc_is_allowed_peer_sockaddr(rtc, peer)) return -1;
+    if (atomic_load_explicit(&rtc->allowed_peer_ip_mode, memory_order_acquire) != 0 &&
+        rtc->has_remote_addr &&
+        !tailrtc_sockaddr_ip_eq(&rtc->remote_addr, peer)) {
+        return -1;
+    }
     int idx = find_pending_peer(rtc, peer);
     if (idx >= 0) { rtc->pending_peers[idx].len = peer_len; return idx; }
     if (rtc->pending_peer_count >= TAILRTC_MAX_PENDING_PEERS) {
@@ -345,6 +492,9 @@ static void send_stun_check_to(tailrtc_t *rtc, const struct sockaddr_storage *de
 {
     if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
         !tailrtc_is_tailscale_sockaddr(dest)) {
+        return;
+    }
+    if (!tailrtc_is_allowed_peer_sockaddr(rtc, dest)) {
         return;
     }
     uint8_t req[640];
@@ -592,6 +742,148 @@ static void handle_rx_dtls(tailrtc_t *rtc, const uint8_t *rx_buf, size_t n,
     else if (drc < 0) notify_disconnected_once(rtc);
 }
 
+static ssize_t recv_udp_packet(tailrtc_t *rtc,
+                               uint8_t *buf,
+                               size_t len,
+                               struct sockaddr_storage *from,
+                               socklen_t *from_len,
+                               tailrtc_ip_addr_t *out_dst_ip,
+                               int *out_has_dst)
+{
+    if (out_has_dst) {
+        *out_has_dst = 0;
+    }
+    if (!rtc->verify_local_dest_ip) {
+        return tailrtc_recvfrom(rtc->sock, buf, len, 0, (struct sockaddr *)from, from_len);
+    }
+
+#if defined(_WIN32)
+    if (!rtc->wsarecvmsg_fn) {
+        return tailrtc_recvfrom(rtc->sock, buf, len, 0, (struct sockaddr *)from, from_len);
+    }
+    WSABUF data_buf;
+    data_buf.len = (ULONG)len;
+    data_buf.buf = (CHAR *)buf;
+    union {
+        WSACMSGHDR hdr;
+        CHAR buf[256];
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    WSAMSG msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.name = (LPSOCKADDR)from;
+    msg.namelen = (INT)*from_len;
+    msg.lpBuffers = &data_buf;
+    msg.dwBufferCount = 1;
+    msg.Control.buf = ctrl.buf;
+    msg.Control.len = (ULONG)sizeof(ctrl.buf);
+    DWORD rx_bytes = 0;
+    if (rtc->wsarecvmsg_fn(rtc->sock, &msg, &rx_bytes, NULL, NULL) == SOCKET_ERROR) {
+        return -1;
+    }
+    *from_len = (socklen_t)msg.namelen;
+    if (out_dst_ip && out_has_dst) {
+        for (WSACMSGHDR *cm = WSA_CMSG_FIRSTHDR(&msg); cm != NULL; cm = WSA_CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO &&
+                (size_t)cm->cmsg_len >= (size_t)WSA_CMSG_LEN(sizeof(IN_PKTINFO))) {
+                IN_PKTINFO pi;
+                memcpy(&pi, WSA_CMSG_DATA(cm), sizeof(pi));
+                memset(out_dst_ip, 0, sizeof(*out_dst_ip));
+                out_dst_ip->family = AF_INET;
+                memcpy(out_dst_ip->bytes, &pi.ipi_addr.s_addr, 4u);
+                *out_has_dst = 1;
+                break;
+            }
+            if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO &&
+                (size_t)cm->cmsg_len >= (size_t)WSA_CMSG_LEN(sizeof(IN6_PKTINFO))) {
+                IN6_PKTINFO pi6;
+                memcpy(&pi6, WSA_CMSG_DATA(cm), sizeof(pi6));
+                memset(out_dst_ip, 0, sizeof(*out_dst_ip));
+                if (IN6_IS_ADDR_V4MAPPED(&pi6.ipi6_addr)) {
+                    out_dst_ip->family = AF_INET;
+                    memcpy(out_dst_ip->bytes, pi6.ipi6_addr.s6_addr + 12, 4u);
+                } else {
+                    out_dst_ip->family = AF_INET6;
+                    memcpy(out_dst_ip->bytes, pi6.ipi6_addr.s6_addr, 16u);
+                }
+                *out_has_dst = 1;
+                break;
+            }
+        }
+    }
+    return (ssize_t)rx_bytes;
+#else
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = len;
+    union {
+        struct cmsghdr hdr;
+        uint8_t buf[256];
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = from;
+    msg.msg_namelen = *from_len;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.buf;
+    msg.msg_controllen = sizeof(ctrl.buf);
+
+    ssize_t n = recvmsg(rtc->sock, &msg, 0);
+    if (n <= 0) {
+        return n;
+    }
+    *from_len = msg.msg_namelen;
+    if (out_dst_ip && out_has_dst) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+#ifdef IP_PKTINFO
+            if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO &&
+                (size_t)cm->cmsg_len >= (size_t)CMSG_LEN(sizeof(struct in_pktinfo))) {
+                struct in_pktinfo pi;
+                memcpy(&pi, CMSG_DATA(cm), sizeof(pi));
+                memset(out_dst_ip, 0, sizeof(*out_dst_ip));
+                out_dst_ip->family = AF_INET;
+                memcpy(out_dst_ip->bytes, &pi.ipi_addr.s_addr, 4u);
+                *out_has_dst = 1;
+                break;
+            }
+#endif
+#ifdef IP_RECVDSTADDR
+            if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVDSTADDR &&
+                (size_t)cm->cmsg_len >= (size_t)CMSG_LEN(sizeof(struct in_addr))) {
+                struct in_addr dst4;
+                memcpy(&dst4, CMSG_DATA(cm), sizeof(dst4));
+                memset(out_dst_ip, 0, sizeof(*out_dst_ip));
+                out_dst_ip->family = AF_INET;
+                memcpy(out_dst_ip->bytes, &dst4.s_addr, 4u);
+                *out_has_dst = 1;
+                break;
+            }
+#endif
+#ifdef IPV6_PKTINFO
+            if (cm->cmsg_level == IPPROTO_IPV6 && cm->cmsg_type == IPV6_PKTINFO &&
+                (size_t)cm->cmsg_len >= (size_t)CMSG_LEN(sizeof(struct in6_pktinfo))) {
+                struct in6_pktinfo pi6;
+                memcpy(&pi6, CMSG_DATA(cm), sizeof(pi6));
+                memset(out_dst_ip, 0, sizeof(*out_dst_ip));
+                if (IN6_IS_ADDR_V4MAPPED(&pi6.ipi6_addr)) {
+                    out_dst_ip->family = AF_INET;
+                    memcpy(out_dst_ip->bytes, pi6.ipi6_addr.s6_addr + 12, 4u);
+                } else {
+                    out_dst_ip->family = AF_INET6;
+                    memcpy(out_dst_ip->bytes, pi6.ipi6_addr.s6_addr, 16u);
+                }
+                *out_has_dst = 1;
+                break;
+            }
+#endif
+        }
+    }
+    return n;
+#endif
+}
+
 static void *io_thread_main(void *arg)
 {
     tailrtc_t *rtc = (tailrtc_t *)arg;
@@ -619,8 +911,11 @@ static void *io_thread_main(void *arg)
                 }
                 struct sockaddr_storage raw_from;
                 socklen_t raw_from_len = sizeof(raw_from);
-                ssize_t n = tailrtc_recvfrom(rtc->sock, rx_buf, sizeof(rx_buf), 0,
-                                             (struct sockaddr *)&raw_from, &raw_from_len);
+                tailrtc_ip_addr_t dst_ip;
+                int has_dst_ip = 0;
+                ssize_t n = recv_udp_packet(rtc, rx_buf, sizeof(rx_buf),
+                                            &raw_from, &raw_from_len,
+                                            &dst_ip, &has_dst_ip);
                 if (n <= 0) {
 #if defined(_WIN32)
                     if (n < 0 && WSAGetLastError() == WSAEMSGSIZE) {
@@ -630,8 +925,17 @@ static void *io_thread_main(void *arg)
                     break;
                 }
 
+                if (rtc->verify_local_dest_ip &&
+                    (!has_dst_ip || !tailrtc_is_allowed_local_ip(rtc, &dst_ip))) {
+                    continue;
+                }
+
                 if (atomic_load_explicit(&rtc->tailscale_only, memory_order_acquire) &&
                     !tailrtc_is_tailscale_sockaddr(&raw_from)) {
+                    continue;
+                }
+
+                if (!tailrtc_is_allowed_peer_sockaddr(rtc, &raw_from)) {
                     continue;
                 }
 

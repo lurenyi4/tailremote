@@ -926,6 +926,53 @@ static void test_p256_keypair_lifetime_beyond_32(void)
 }
 #endif
 
+static void test_dtls_restart_no_leak(void)
+{
+    tailrtc_dtls_t *client = tailrtc_dtls_create();
+    tailrtc_dtls_t *server = tailrtc_dtls_create();
+    CHECK(client != NULL && server != NULL);
+
+    pipe_q_t c_to_s, s_to_c;
+    memset(&c_to_s, 0, sizeof(c_to_s));
+    memset(&s_to_c, 0, sizeof(s_to_c));
+
+    /* First start + partial start (simulating retry path), then restart cleanly */
+    CHECK(tailrtc_dtls_start(client, 0, tailrtc_dtls_fingerprint(server), q_push, &c_to_s) == 0);
+    CHECK(tailrtc_dtls_start(server, 1, tailrtc_dtls_fingerprint(client), q_push, &s_to_c) == 0);
+    tailrtc_srtp_keys_t client_keys, server_keys;
+    memset(&client_keys, 0, sizeof(client_keys));
+    memset(&server_keys, 0, sizeof(server_keys));
+    CHECK(tailrtc_dtls_tick(client, &client_keys) >= 0);
+
+    memset(&c_to_s, 0, sizeof(c_to_s));
+    memset(&s_to_c, 0, sizeof(s_to_c));
+    CHECK(tailrtc_dtls_start(client, 0, tailrtc_dtls_fingerprint(server), q_push, &c_to_s) == 0);
+    CHECK(tailrtc_dtls_start(server, 1, tailrtc_dtls_fingerprint(client), q_push, &s_to_c) == 0);
+
+    int client_done = 0, server_done = 0;
+    CHECK(tailrtc_dtls_tick(client, &client_keys) >= 0);
+    for (int iter = 0; iter < 64 && !(client_done && server_done); iter++) {
+        while (c_to_s.tail < c_to_s.head) {
+            int idx = c_to_s.tail++ % 32;
+            int r = tailrtc_dtls_feed_packet(server, c_to_s.pkts[idx], c_to_s.lens[idx], &server_keys);
+            CHECK(r >= 0);
+            if (r == 1) server_done = 1;
+        }
+        while (s_to_c.tail < s_to_c.head) {
+            int idx = s_to_c.tail++ % 32;
+            int r = tailrtc_dtls_feed_packet(client, s_to_c.pkts[idx], s_to_c.lens[idx], &client_keys);
+            CHECK(r >= 0);
+            if (r == 1) client_done = 1;
+        }
+    }
+    CHECK(client_done == 1 && server_done == 1);
+    CHECK(memcmp(client_keys.local_key, server_keys.remote_key, 30) == 0);
+    CHECK(memcmp(server_keys.local_key, client_keys.remote_key, 30) == 0);
+
+    tailrtc_dtls_destroy(client);
+    tailrtc_dtls_destroy(server);
+}
+
 int main(void)
 {
     CHECK(tailrtc_srtp_global_init() == 0);
@@ -1020,8 +1067,11 @@ int main(void)
     /* 8. 4,096-byte chunked unaligned AES-CTR across batch boundary */
     test_aes128_ctr_chunked_unaligned_4096();
 
+    /* 9. Restarting DTLS context on retry path cleanly resets state without leaking */
+    test_dtls_restart_no_leak();
+
 #if !defined(TAILRTC_CRYPTO_OPENSSL)
-    /* 9. P-256 keypair lifetime beyond 32 generated keypairs */
+    /* 10. P-256 keypair lifetime beyond 32 generated keypairs */
     test_p256_keypair_lifetime_beyond_32();
 #endif
 
