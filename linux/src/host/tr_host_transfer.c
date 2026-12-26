@@ -11,11 +11,28 @@
 #include <unistd.h>
 
 void tr_host_handle_drop_target(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+    if (strcmp(req->method, "POST") != 0) {
+        tailhttp_send_error_headers(conn, 405, "Method not allowed.", NULL, false, "Allow: POST\r\n");
+        return;
+    }
+
     double nx = 0.0, ny = 0.0;
     char disp[64] = {0};
     bool ok = false;
 
-    if (strcmp(req->method, "GET") == 0) {
+    if (req->body && req->body_len > 0) {
+        tr_jv_t *body = tr_json_parse(req->body, req->body_len);
+        const tr_jv_t *jx = tr_jv_get(body, "x");
+        const tr_jv_t *jy = tr_jv_get(body, "y");
+        if (tr_jv_is_num(jx) && tr_jv_is_num(jy)) {
+            nx = tr_jv_num(jx, 0.0);
+            ny = tr_jv_num(jy, 0.0);
+            if (isfinite(nx) && isfinite(ny)) ok = true;
+        }
+        snprintf(disp, sizeof(disp), "%s", tr_jv_str(tr_jv_get(body, "display"), ""));
+        tr_json_free(body);
+    }
+    if (!ok) {
         char sx[64] = {0}, sy[64] = {0};
         if (tailhttp_query_param(req, "x", sx, sizeof(sx)) &&
             tailhttp_query_param(req, "y", sy, sizeof(sy))) {
@@ -27,18 +44,9 @@ void tr_host_handle_drop_target(tr_host_t *host, tailhttp_conn_t *conn, const ta
                 ok = true;
             }
         }
-        tailhttp_query_param(req, "display", disp, sizeof(disp));
-    } else if (strcmp(req->method, "POST") == 0) {
-        tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
-        const tr_jv_t *jx = tr_jv_get(body, "x");
-        const tr_jv_t *jy = tr_jv_get(body, "y");
-        if (tr_jv_is_num(jx) && tr_jv_is_num(jy)) {
-            nx = tr_jv_num(jx, 0.0);
-            ny = tr_jv_num(jy, 0.0);
-            if (isfinite(nx) && isfinite(ny)) ok = true;
+        if (!disp[0]) {
+            tailhttp_query_param(req, "display", disp, sizeof(disp));
         }
-        snprintf(disp, sizeof(disp), "%s", tr_jv_str(tr_jv_get(body, "display"), ""));
-        tr_json_free(body);
     }
 
     if (!ok) {

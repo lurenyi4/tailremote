@@ -28,4 +28,8 @@ size_t tr_mdns_handle_query(const tr_mdns_config_t *cfg,
                             uint8_t *resp, size_t resp_cap,
                             bool *out_unicast);
 
+/* RFC 6762 §11: return true iff src_ip_net (network byte order) is on a local
+ * link/subnet (or loopback/link-local) and, for port-5353 queries, ttl == 255. */
+bool tr_mdns_is_allowed_source(uint32_t src_ip_net, uint16_t src_port, int ttl);
+
 #endif

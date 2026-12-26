@@ -1,6 +1,7 @@
 #include "tr_host_internal.h"
 #include "util/tr_curl.h"
 
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -308,15 +309,43 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
             ip_count++;
         }
     } else {
-        size_t n = tr_tailscale_local_ipv4s(ip_storage, 7);
-        for (size_t i = 0; i < n; ++i) {
-            host_ips[ip_count] = ip_storage[i];
-            ip_count++;
+        /* In Direct Mode (or local-only fallback), emit ONLY the single local interface IPv4
+         * matching the accepted HTTP connection rather than enumerating all host interfaces. */
+        const char *cand_ip = req->local_ip;
+        if (cand_ip && strncasecmp(cand_ip, "::ffff:", 7) == 0) {
+            cand_ip += 7;
         }
-        if (ip_count == 0) {
-            snprintf(ip_storage[0], 64, "127.0.0.1");
+        struct in_addr a4;
+        if (cand_ip && cand_ip[0] && inet_pton(AF_INET, cand_ip, &a4) == 1 && a4.s_addr != 0) {
+            snprintf(ip_storage[0], 64, "%s", cand_ip);
             host_ips[0] = ip_storage[0];
             ip_count = 1;
+        } else {
+            const char *host_hdr = tailhttp_header(req, "Host");
+            char hhost[64] = {0};
+            if (host_hdr && host_hdr[0]) {
+                const char *colon = strchr(host_hdr, ':');
+                size_t hlen = colon ? (size_t)(colon - host_hdr) : strlen(host_hdr);
+                if (hlen > 0 && hlen < sizeof(hhost)) {
+                    memcpy(hhost, host_hdr, hlen);
+                    hhost[hlen] = '\0';
+                }
+            }
+            if (hhost[0] && inet_pton(AF_INET, hhost, &a4) == 1 && a4.s_addr != 0) {
+                snprintf(ip_storage[0], 64, "%s", hhost);
+                host_ips[0] = ip_storage[0];
+                ip_count = 1;
+            } else {
+                size_t n = tr_tailscale_local_ipv4s(ip_storage, 1);
+                if (n > 0) {
+                    host_ips[0] = ip_storage[0];
+                    ip_count = 1;
+                } else {
+                    snprintf(ip_storage[0], 64, "127.0.0.1");
+                    host_ips[0] = ip_storage[0];
+                    ip_count = 1;
+                }
+            }
         }
     }
 
@@ -384,6 +413,10 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
 
     tailrtc_set_prefer_h265_main10(s->rtc, want_hdr ? 1 : 0);
+    if (!is_direct_req && !host->cfg.direct_mode &&
+        !tr_host_is_local_request(host, req, is_direct_req) && owner[0]) {
+        tailrtc_set_allowed_peer_ip(s->rtc, owner);
+    }
     char answer_sdp[16384];
     int rc = tailrtc_handle_offer(s->rtc, offer_sdp, host_ips, ip_count,
                                   answer_sdp, sizeof(answer_sdp));

@@ -13,25 +13,48 @@ extern "C" {
 
 typedef struct {
     bool available;
+    bool sig_verified;
     char current[64];
     char latest[64];
     char notes[512];
     char release_url[320];
     char pkg_url[320];
     char sha256[65];
+    char sig[129];
 } tr_update_info_t;
 
 /* Strict semver comparison: returns true iff remote and local are valid semver and remote > local. */
 bool tr_update_semver_is_newer(const char *remote, const char *local);
 
-/* Return true if url is a safe http(s) URL without whitespace or shell metacharacters. */
+/* Return true if url is a safe https URL without traversal, whitespace, or shell metacharacters. */
 bool tr_update_is_safe_url(const char *url);
+
+/* Return true iff url is an exact trusted HTTPS release package URL without traversal/query/fragment/userinfo. */
+bool tr_update_is_trusted_pkg_url(const char *url);
 
 /* Return the manifest platform key for the current Linux distribution and architecture, or NULL if unsupported. */
 const char *tr_update_platform_key(void);
 
 /* Same as tr_update_platform_key(), inspecting package databases under root_dir (NULL/"" for "/"). */
 const char *tr_update_platform_key_at(const char *root_dir);
+
+/* Verify Ed25519 signature over canonical package metadata against a 32-byte public key. */
+bool tr_update_verify_pkg_signature_with_key(const char *platform_key,
+                                             const char *latest_version,
+                                             const char *pkg_url,
+                                             const char *sha256,
+                                             const char *sig,
+                                             const uint8_t pubkey[32]);
+
+/* Verify Ed25519 signature against the compiled-in pinned release public key (fails closed if unconfigured). */
+bool tr_update_verify_pkg_signature(const char *platform_key,
+                                    const char *latest_version,
+                                    const char *pkg_url,
+                                    const char *sha256,
+                                    const char *sig);
+
+/* Return true iff info represents a verified, installable update for the current platform. */
+bool tr_update_can_install(const tr_update_info_t *info);
 
 /*
  * Parse a latest.json manifest and compare against current_version.
@@ -47,24 +70,38 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
                                            const char *platform_key,
                                            tr_update_info_t *out);
 
-/* Format the package upgrade command for an available update. */
+/* Format the package upgrade command for a verified update (fails closed without valid sha256 + Ed25519 sig). */
 bool tr_update_format_command(const char *latest_version, const char *pkg_url,
-                              const char *sha256, char *out, size_t cap);
+                              const char *sha256, const char *sig,
+                              char *out, size_t cap);
 
 bool tr_update_format_command_for_platform(const char *latest_version, const char *pkg_url,
-                                           const char *sha256, const char *platform_key,
+                                           const char *sha256, const char *sig,
+                                           const char *platform_key,
                                            char *out, size_t cap);
+
+bool tr_update_format_command_for_platform_with_key(const char *latest_version, const char *pkg_url,
+                                                    const char *sha256, const char *sig,
+                                                    const char *platform_key,
+                                                    const uint8_t pubkey[32],
+                                                    char *out, size_t cap);
 
 /* Build argv[] for a known terminal launcher; returns false if term is unrecognized. */
 bool tr_update_build_terminal_argv(const char *term, const char *cmd, const char *script,
                                    const char *argv_out[8]);
 
-/* Launch a native terminal running the upgrade command. Returns false if unsupported or no terminal is available. */
+/* Launch a native terminal running the verified upgrade command. Returns false if unverified/unsupported/unavailable. */
 bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
-                               const char *sha256);
+                               const char *sha256, const char *sig);
 
 bool tr_update_launch_terminal_for_platform(const char *latest_version, const char *pkg_url,
-                                            const char *sha256, const char *platform_key);
+                                            const char *sha256, const char *sig,
+                                            const char *platform_key);
+
+bool tr_update_launch_terminal_for_platform_with_key(const char *latest_version, const char *pkg_url,
+                                                     const char *sha256, const char *sig,
+                                                     const char *platform_key,
+                                                     const uint8_t pubkey[32]);
 
 /* Fetch and parse the update manifest (respecting TAILREMOTE_UPDATE_URL and optional stop_flag). */
 bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,

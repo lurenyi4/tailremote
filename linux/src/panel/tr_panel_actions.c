@@ -477,12 +477,12 @@ static void *update_launch_worker(void *arg) {
     if (!job->show_sheet) {
         if (!job->info.available) {
             snprintf(toast, sizeof(toast), "No update available");
-        } else if (tr_update_launch_terminal(job->info.latest, job->info.pkg_url, job->info.sha256)) {
+        } else if (tr_update_launch_terminal(job->info.latest, job->info.pkg_url, job->info.sha256, job->info.sig)) {
             snprintf(toast, sizeof(toast), "Opening terminal to update...");
         } else {
             char cmd[1024];
-            if (!tr_update_format_command(job->info.latest, job->info.pkg_url, job->info.sha256, cmd, sizeof(cmd))) {
-                snprintf(toast, sizeof(toast), "No update command available");
+            if (!tr_update_format_command(job->info.latest, job->info.pkg_url, job->info.sha256, job->info.sig, cmd, sizeof(cmd))) {
+                snprintf(toast, sizeof(toast), "Download verified release from GitHub");
             } else if (tr_omarchy_copy_text(cmd)) {
                 snprintf(toast, sizeof(toast), "Copied update command");
             } else {
@@ -522,6 +522,7 @@ void tr_panel_poll_update_result(tr_wl_panel_t *p) {
         snprintf(p->state.update_release_url, sizeof(p->state.update_release_url), "%s", p->update_result.release_url);
         snprintf(p->state.update_pkg_url, sizeof(p->state.update_pkg_url), "%s", p->update_result.pkg_url);
         snprintf(p->state.update_sha256, sizeof(p->state.update_sha256), "%s", p->update_result.sha256);
+        snprintf(p->state.update_sig, sizeof(p->state.update_sig), "%s", p->update_result.sig);
         if (p->update_show_sheet) p->state.update_sheet_open = p->state.update_available;
         tr_panel_relayout(p);
         p->dirty = true;
@@ -566,6 +567,7 @@ static void action_run_update(tr_wl_panel_t *p, bool show_sheet) {
     snprintf(job->info.release_url, sizeof(job->info.release_url), "%s", p->state.update_release_url);
     snprintf(job->info.pkg_url, sizeof(job->info.pkg_url), "%s", p->state.update_pkg_url);
     snprintf(job->info.sha256, sizeof(job->info.sha256), "%s", p->state.update_sha256);
+    snprintf(job->info.sig, sizeof(job->info.sig), "%s", p->state.update_sig);
 
     if (p->update_checked_ms && tr_update_semver_is_newer(p->update_result.latest, job->info.latest))
         job->info = p->update_result;

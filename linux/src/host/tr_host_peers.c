@@ -252,7 +252,8 @@ void tr_host_peers_stop(tr_host_t *host) {
     host->peer_cache = NULL;
 }
 
-void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                          bool is_local) {
     tr_ts_status_t ts = {0};
     pthread_mutex_lock(&host->mu);
     bool copied = tr_ts_status_copy(&ts, &host->ts);
@@ -303,7 +304,15 @@ void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         return;
     }
     char refresh[8] = {0};
-    if (req) tailhttp_query_param(req, "refresh", refresh, sizeof(refresh));
+    bool force_refresh = false;
+    if (req) {
+        if (strcmp(req->method, "POST") == 0) {
+            force_refresh = true;
+        } else if (is_local && tailhttp_query_param(req, "refresh", refresh, sizeof(refresh)) &&
+                   strcmp(refresh, "1") == 0) {
+            force_refresh = true;
+        }
+    }
     tr_host_peer_row_t *rows = calloc(TR_DISCOVERY_MAX_PEERS, sizeof(*rows));
     if (!rows) {
         tr_ts_status_free(&ts);
@@ -312,8 +321,7 @@ void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
     pthread_mutex_lock(&cache->mu);
     if (!atomic_load(&cache->stop) && !cache->requested &&
-        (!cache->ready || tr_host_now_ms() - cache->refreshed >= 5000 ||
-         strcmp(refresh, "1") == 0)) {
+        (!cache->ready || tr_host_now_ms() - cache->refreshed >= 5000 || force_refresh)) {
         cache->requested = true;
         pthread_cond_signal(&cache->cv);
     }

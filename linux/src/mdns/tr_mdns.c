@@ -4,6 +4,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -468,6 +470,36 @@ static int64_t monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+bool tr_mdns_is_allowed_source(uint32_t src_ip_net, uint16_t src_port, int ttl) {
+    uint32_t ip = ntohl(src_ip_net);
+    if (ip == 0) return false;
+    /* RFC 6762 §11: mDNS packets from port 5353 MUST have IP TTL == 255. */
+    if (src_port == TR_MDNS_PORT && ttl >= 0 && ttl != 255) {
+        return false;
+    }
+    /* Loopback (127.0.0.0/8) or IPv4 link-local (169.254.0.0/16) are link-local. */
+    if ((ip & 0xFF000000u) == 0x7F000000u || (ip & 0xFFFF0000u) == 0xA9FE0000u) {
+        return true;
+    }
+    /* Verify source IP belongs to a directly attached UP interface's subnet. */
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) return false;
+    bool on_link = false;
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_netmask) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET || ifa->ifa_netmask->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_UP) == 0) continue;
+        uint32_t if_ip = ((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr;
+        uint32_t mask = ((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
+        if (mask != 0 && (src_ip_net & mask) == (if_ip & mask)) {
+            on_link = true;
+            break;
+        }
+    }
+    freeifaddrs(ifaddr);
+    return on_link;
+}
+
 static void *mdns_thread_main(void *arg) {
     tr_mdns_t *m = (tr_mdns_t *)arg;
     uint8_t pkt[1500];
@@ -514,19 +546,46 @@ static void *mdns_thread_main(void *arg) {
         if (fds[0].revents & POLLIN) {
             uint8_t rx[1500];
             struct sockaddr_in src;
-            socklen_t srclen = sizeof(src);
-            ssize_t n = recvfrom(m->sock_fd, rx, sizeof(rx), 0,
-                                 (struct sockaddr *)&src, &srclen);
-            if (n > 0) {
+            memset(&src, 0, sizeof(src));
+            struct iovec iov = { .iov_base = rx, .iov_len = sizeof(rx) };
+            uint8_t cbuf[128];
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_name = &src;
+            msg.msg_namelen = sizeof(src);
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            ssize_t n = recvmsg(m->sock_fd, &msg, 0);
+            if (n > 0 && msg.msg_namelen >= sizeof(src) && src.sin_family == AF_INET) {
+                int rx_ttl = -1;
+#ifdef IP_TTL
+                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                    if (cm->cmsg_level == IPPROTO_IP &&
+                        (cm->cmsg_type == IP_TTL
+#ifdef IP_RECVTTL
+                         || cm->cmsg_type == IP_RECVTTL
+#endif
+                        ) && cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                        memcpy(&rx_ttl, CMSG_DATA(cm), sizeof(int));
+                        break;
+                    }
+                }
+#endif
+                uint16_t sport = ntohs(src.sin_port);
+                if (!tr_mdns_is_allowed_source(src.sin_addr.s_addr, sport, rx_ttl)) {
+                    continue;
+                }
                 uint8_t tx[1500];
                 bool unicast = false;
                 size_t tx_len = tr_mdns_handle_query(&m->cfg, rx, (size_t)n,
-                                                     ntohs(src.sin_port),
+                                                     sport,
                                                      tx, sizeof(tx), &unicast);
                 if (tx_len > 0) {
                     if (unicast) {
                         (void)sendto(m->sock_fd, tx, tx_len, 0,
-                                     (const struct sockaddr *)&src, srclen);
+                                     (const struct sockaddr *)&src, msg.msg_namelen);
                     } else {
                         mdns_send_multicast(m->sock_fd, tx, tx_len);
                     }
@@ -552,6 +611,9 @@ tr_mdns_t *tr_mdns_start(const tr_mdns_config_t *cfg) {
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 #ifdef SO_REUSEPORT
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+#ifdef IP_RECVTTL
+    (void)setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &one, sizeof(one));
 #endif
 
     struct sockaddr_in bind_addr;

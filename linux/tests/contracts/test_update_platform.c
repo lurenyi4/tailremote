@@ -1,5 +1,6 @@
 #include "host/tr_update.h"
 
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,42 @@ static int g_plat_checks = 0;
             exit(1);                                                                     \
         }                                                                                \
     } while (0)
+
+static void plat_sign_test_update(const char *platform_key, const char *version,
+                                  const char *pkg_url, const char *sha256,
+                                  uint8_t pub_out[32], char sig_hex_out[129]) {
+    EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+    PCHECK(kctx != NULL);
+    EVP_PKEY *pkey = NULL;
+    PCHECK(EVP_PKEY_keygen_init(kctx) == 1);
+    PCHECK(EVP_PKEY_keygen(kctx, &pkey) == 1 && pkey != NULL);
+    EVP_PKEY_CTX_free(kctx);
+
+    size_t pub_len = 32;
+    PCHECK(EVP_PKEY_get_raw_public_key(pkey, pub_out, &pub_len) == 1 && pub_len == 32);
+
+    char msg[640];
+    int mlen = snprintf(msg, sizeof(msg), "tailremote-update-v1\n%s\n%s\n%s\n%s\n",
+                        platform_key, version, sha256, pkg_url);
+    PCHECK(mlen > 0 && (size_t)mlen < sizeof(msg));
+
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    PCHECK(mctx != NULL);
+    uint8_t sig[64];
+    size_t sig_len = sizeof(sig);
+    PCHECK(EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey) == 1);
+    PCHECK(EVP_DigestSign(mctx, sig, &sig_len, (const unsigned char *)msg, (size_t)mlen) == 1);
+    PCHECK(sig_len == 64);
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 64; ++i) {
+        sig_hex_out[i * 2] = hex[sig[i] >> 4];
+        sig_hex_out[i * 2 + 1] = hex[sig[i] & 0x0F];
+    }
+    sig_hex_out[128] = '\0';
+}
 
 static void mkdir_p_two(const char *root, const char *sub) {
     char p[512];
@@ -124,10 +161,10 @@ static void test_unsupported_manifest_and_commands(void) {
 
         char cmd[1024];
         memset(cmd, 'X', sizeof(cmd));
-        PCHECK(!tr_update_format_command_for_platform("2.5.0", NULL, NULL,
+        PCHECK(!tr_update_format_command_for_platform("2.5.0", NULL, NULL, NULL,
                                                       k_unsupported[i], cmd, sizeof(cmd)));
         PCHECK(cmd[0] == '\0');
-        PCHECK(!tr_update_format_command_for_platform("2.5.0", trusted_arch_url, good_sha,
+        PCHECK(!tr_update_format_command_for_platform("2.5.0", trusted_arch_url, good_sha, NULL,
                                                       k_unsupported[i], cmd, sizeof(cmd)));
         PCHECK(cmd[0] == '\0');
     }
@@ -149,10 +186,11 @@ static void test_unsupported_terminal_launch_refused(void) {
 
     const char *trusted_url =
         "https://github.com/LewisOrton/tailremote/releases/download/v2.5.0/tailremote-2.5.0-1-x86_64.pkg.tar.zst";
-    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, NULL, NULL));
-    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, NULL, ""));
-    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, NULL, "linux-rpm-x86_64"));
-    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, NULL, "linux-apk-x86_64"));
+    const char *good_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, good_sha, NULL, NULL));
+    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, good_sha, NULL, ""));
+    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, good_sha, NULL, "linux-rpm-x86_64"));
+    PCHECK(!tr_update_launch_terminal_for_platform("2.5.0", trusted_url, good_sha, NULL, "linux-apk-x86_64"));
     PCHECK(access(marker_path, F_OK) != 0);
 
     if (saved_path) {
@@ -183,12 +221,28 @@ static void test_terminal_launch_fallthrough(void) {
     char *saved_path = orig_path ? strdup(orig_path) : NULL;
     PCHECK(setenv("PATH", tmpdir, 1) == 0);
 
-    PCHECK(!tr_update_launch_terminal_for_platform("2.2.0", NULL, NULL, "linux-arch-x86_64"));
+    const char *canon_url =
+        "https://github.com/LewisOrton/tailremote/releases/download/v2.2.0/tailremote-2.2.0-1-x86_64.pkg.tar.zst";
+    const char *good_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    uint8_t pub[32];
+    char sig[129];
+    plat_sign_test_update("linux-arch-x86_64", "2.2.0", canon_url, good_sha, pub, sig);
+
+    PCHECK(!tr_update_launch_terminal_for_platform_with_key(
+        "2.2.0", NULL, good_sha, sig, "linux-arch-x86_64", pub));
 
     char foot_script[384];
     snprintf(foot_script, sizeof(foot_script), "#!/bin/sh\n: > '%s'\nexit 0\n", marker_path);
     write_file_mode(foot_path, foot_script, 0755);
-    PCHECK(tr_update_launch_terminal_for_platform("2.2.0", NULL, NULL, "linux-arch-x86_64"));
+
+    /* Unsigned launch MUST be refused even with working terminal present. */
+    PCHECK(!tr_update_launch_terminal_for_platform_with_key(
+        "2.2.0", NULL, good_sha, NULL, "linux-arch-x86_64", pub));
+    PCHECK(access(marker_path, F_OK) != 0);
+
+    /* Verified signed launch succeeds via fallthrough to foot. */
+    PCHECK(tr_update_launch_terminal_for_platform_with_key(
+        "2.2.0", NULL, good_sha, sig, "linux-arch-x86_64", pub));
     bool launched = false;
     struct timespec nap = { 0, 10 * 1000 * 1000L };
     for (int i = 0; i < 100; ++i) {

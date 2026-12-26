@@ -375,7 +375,7 @@ int tr_cli_cmd_update(int argc, char **argv) {
     }
 
     char cmd[1024];
-    bool has_cmd = tr_update_format_command(info.latest, info.pkg_url, info.sha256, cmd, sizeof(cmd));
+    bool has_cmd = tr_update_format_command(info.latest, info.pkg_url, info.sha256, info.sig, cmd, sizeof(cmd));
 
     if (check_only) {
         printf("Current:  %s\n", info.current[0] ? info.current : TAILREMOTE_VERSION);

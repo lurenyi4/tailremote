@@ -10,6 +10,10 @@ extern "C" {
 #endif
 
 #define TAILHTTP_MAX_HEADERS 64
+#define TAILHTTP_STRICT_CSP \
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " \
+    "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; " \
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
 typedef struct {
     char *name;
@@ -23,6 +27,8 @@ typedef struct {
     char query[1024];
     char peer_ip[64];
     uint16_t peer_port;
+    char local_ip[64];
+    uint16_t local_port;
     tailhttp_header_t headers[TAILHTTP_MAX_HEADERS];
     size_t header_count;
     int64_t content_length;
@@ -44,6 +50,8 @@ typedef struct {
     tailhttp_handler_cb on_request;
     tailhttp_is_streaming_cb is_streaming;
     void *userdata;
+    int header_timeout_ms;   /* 0 = default (15000 ms wall-clock deadline) */
+    int max_conns_per_ip;    /* 0 = default (16 active connections per peer IP) */
 } tailhttp_config_t;
 
 tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg);
@@ -65,6 +73,8 @@ int tailhttp_send_json(tailhttp_conn_t *conn, int status, const char *json, size
                        const char *extra_headers);
 int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
                         const char *code, bool auth_required);
+int tailhttp_send_error_headers(tailhttp_conn_t *conn, int status, const char *message,
+                                const char *code, bool auth_required, const char *extra_headers);
 int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *content_type,
                        const char *extra_headers);
 int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path);

@@ -397,12 +397,13 @@ static void *reaper_thread_main(void *arg) {
             pthread_mutex_lock(&host->mu);
             tr_update_info_t upd = host->update;
             pthread_mutex_unlock(&host->mu);
-            bool launched = upd.available && tr_update_launch_terminal(upd.latest, upd.pkg_url, upd.sha256);
+            bool launched = upd.available &&
+                            tr_update_launch_terminal(upd.latest, upd.pkg_url, upd.sha256, upd.sig);
             const char *err = launched
                 ? ""
-                : (tr_update_platform_key()
+                : (tr_update_can_install(&upd)
                        ? "Could not open a terminal on the host."
-                       : "Automatic updates are not available on this system. Download the latest release from GitHub.");
+                       : "Automatic updates require a verified package signature. Download the latest release from GitHub.");
             pthread_mutex_lock(&host->mu);
             host->update_launching = false;
             snprintf(host->update_error, sizeof(host->update_error), "%s", err);
@@ -427,7 +428,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     if (cfg->web_dir && cfg->web_dir[0]) {
         snprintf(host->web_dir, sizeof(host->web_dir), "%s", cfg->web_dir);
     } else {
-        snprintf(host->web_dir, sizeof(host->web_dir), "web");
+        snprintf(host->web_dir, sizeof(host->web_dir), "/usr/share/tailremote/web");
     }
 
     if (gethostname(host->hostname, sizeof(host->hostname) - 1) != 0 || !host->hostname[0]) {
@@ -631,6 +632,7 @@ void tr_host_stop(tr_host_t *host) {
     tr_session_t *to_close[TR_MAX_SESSIONS];
     int close_count = 0;
     pthread_mutex_lock(&host->mu);
+    memset(host->direct_cookies, 0, sizeof(host->direct_cookies));
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         if (host->sessions[i]) {
             tr_session_t *s = host->sessions[i];
@@ -699,27 +701,17 @@ void tr_host_sync_direct_mdns(tr_host_t *host) {
     if (!host) return;
     pthread_mutex_lock(&host->direct_ctrl_mu);
     pthread_mutex_lock(&host->mu);
-    bool ts_active = !host->stopping && !host->cfg.direct_mode && host->ts.running &&
-                     host->ts.url[0] != '\0' && (host->cfg.no_serve || host->serve_started) &&
-                     host->ts.error[0] == '\0';
     bool direct_active = !host->stopping &&
                          ((host->cfg.direct_mode && host->http != NULL) || host->direct_http != NULL);
-    uint16_t ts_port = host->cfg.https_port ? host->cfg.https_port : TR_TS_DEFAULT_HTTPS_PORT;
     uint16_t direct_port = host->cfg.direct_mode
                                ? (host->http ? tailhttp_port(host->http) : host->cfg.port)
                                : (host->direct_http ? tailhttp_port(host->direct_http) : host->direct_port);
-    char ts_url[256] = {0};
-    if (ts_active) snprintf(ts_url, sizeof(ts_url), "%s", host->ts.url);
     char hostname[128];
     snprintf(hostname, sizeof(hostname), "%s", host->hostname);
     pthread_mutex_unlock(&host->mu);
 
-    if (ts_active && !tr_tailscale_serve_is_active(ts_port)) {
-        ts_active = false;
-        ts_url[0] = '\0';
-    }
-    uint16_t port = ts_active ? ts_port : (direct_active ? direct_port : 0);
-    if ((!ts_active && !direct_active) || port == 0) {
+    /* Never advertise private .ts.net URLs over LAN mDNS or run mDNS when Direct Mode is disabled. */
+    if (!direct_active || direct_port == 0) {
         tr_mdns_stop(host->direct_mdns);
         host->direct_mdns = NULL;
         pthread_mutex_unlock(&host->direct_ctrl_mu);
@@ -730,9 +722,8 @@ void tr_host_sync_direct_mdns(tr_host_t *host) {
     memset(&cfg, 0, sizeof(cfg));
     snprintf(cfg.display_name, sizeof(cfg.display_name), "%s", hostname);
     pick_primary_lan_ip(cfg.host_ip, sizeof(cfg.host_ip));
-    cfg.port = port;
-    if (ts_url[0]) snprintf(cfg.url, sizeof(cfg.url), "%s", ts_url);
-    else snprintf(cfg.scheme, sizeof(cfg.scheme), "http");
+    cfg.port = direct_port;
+    snprintf(cfg.scheme, sizeof(cfg.scheme), "http");
     if (!tr_mdns_matches(host->direct_mdns, &cfg)) {
         tr_mdns_stop(host->direct_mdns);
         host->direct_mdns = tr_mdns_start(&cfg);

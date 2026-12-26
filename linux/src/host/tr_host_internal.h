@@ -24,6 +24,9 @@
 #define TR_MAX_SESSIONS              8
 #define TR_MAX_DISPLAYS              16
 #define TR_MAX_AUTH_TRACK            64
+#define TR_MAX_DIRECT_SESSIONS       64
+#define TR_DIRECT_COOKIE_BYTES       32
+#define TR_DIRECT_COOKIE_HEX_LEN     (TR_DIRECT_COOKIE_BYTES * 2)
 
 typedef struct {
     bool active;
@@ -37,8 +40,17 @@ typedef struct {
 typedef struct {
     char ip[64];
     int fails;
+    int lockouts;
     uint64_t window_start_ms;
+    uint64_t lockout_until_ms;
 } auth_fail_entry_t;
+
+typedef struct {
+    bool active;
+    char cookie[TR_DIRECT_COOKIE_HEX_LEN + 1];
+    uint64_t created_ms;
+    uint64_t last_seen_ms;
+} direct_session_cookie_t;
 
 typedef struct tr_session {
     struct tr_focus_worker *focus;
@@ -111,7 +123,8 @@ struct tr_host {
     bool session_locked;
     bool can_unlock;
     unsigned unlock_failures;
-    uint64_t unlock_window_ms;
+    uint64_t unlock_last_fail_ms;
+    uint64_t unlock_lockout_until_ms;
     bool unlock_busy;
     tr_host_config_t cfg;
     char web_dir[PATH_MAX];
@@ -157,6 +170,11 @@ struct tr_host {
     pending_offer_t pending_offers_list[TR_MAX_SESSIONS];
     tr_session_t *sessions[TR_MAX_SESSIONS];
     auth_fail_entry_t auth_fails[TR_MAX_AUTH_TRACK];
+    int auth_global_fails;
+    int auth_global_lockouts;
+    uint64_t auth_global_window_ms;
+    uint64_t auth_global_lockout_until_ms;
+    direct_session_cookie_t direct_cookies[TR_MAX_DIRECT_SESSIONS];
     char last_session_error[256];
 
     pthread_t reaper_thread;
@@ -206,7 +224,8 @@ void tr_host_handle_wake(tr_host_t *host, tailhttp_conn_t *conn,
 /* tr_host_peers.c */
 void tr_host_peers_cancel(tr_host_t *host);
 void tr_host_peers_stop(tr_host_t *host);
-void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req);
+void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                          bool is_local);
 
 /* tr_host_media.c */
 void tr_host_media_on_datachannel_open(tr_session_t *s, const char *label);

@@ -88,25 +88,38 @@ void tr_transfer_prune_staging(const char *drops_dir, time_t max_age_sec, const 
 }
 
 void tr_transfer_ensure_staging_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
     const char *home = getenv("HOME");
     if (home && home[0] == '/') {
         char cache_dir[PATH_MAX];
         char tr_dir[PATH_MAX];
+        char drops_dir[PATH_MAX];
         int n1 = snprintf(cache_dir, sizeof(cache_dir), "%s/.cache", home);
         int n2 = snprintf(tr_dir, sizeof(tr_dir), "%s/.cache/tailremote", home);
-        int n3 = snprintf(out, cap, "%s/.cache/tailremote/drops", home);
+        int n3 = snprintf(drops_dir, sizeof(drops_dir), "%s/.cache/tailremote/drops", home);
         if (n1 > 0 && (size_t)n1 < sizeof(cache_dir) &&
             n2 > 0 && (size_t)n2 < sizeof(tr_dir) &&
-            n3 > 0 && (size_t)n3 < cap) {
+            n3 > 0 && (size_t)n3 < sizeof(drops_dir)) {
             (void)mkdir(cache_dir, 0755);
-            (void)mkdir(tr_dir, 0700);
-            if (mkdir(out, 0700) == 0 || errno == EEXIST) {
+            if (tr_transfer_verify_private_dir_0700(tr_dir) &&
+                tr_transfer_verify_private_dir_0700(drops_dir)) {
+                snprintf(out, cap, "%s", drops_dir);
                 return;
             }
         }
     }
-    snprintf(out, cap, "/tmp/tailremote-clipboard-%u", (unsigned)getuid());
-    (void)mkdir(out, 0700);
+    char cand[PATH_MAX];
+    int n = snprintf(cand, sizeof(cand), "/tmp/tailremote-clipboard-%u", (unsigned)getuid());
+    if (n > 0 && (size_t)n < sizeof(cand) && tr_transfer_verify_private_dir_0700(cand)) {
+        snprintf(out, cap, "%s", cand);
+        return;
+    }
+    char tmpl[64];
+    snprintf(tmpl, sizeof(tmpl), "/tmp/tailremote-clip-XXXXXX");
+    if (mkdtemp(tmpl) && tr_transfer_verify_private_dir_0700(tmpl)) {
+        snprintf(out, cap, "%s", tmpl);
+    }
 }
 
 char *tr_transfer_clipboard_get_text(tr_transfer_t *t) {
@@ -387,6 +400,7 @@ int tr_transfer_move_staged_to_downloads(tr_transfer_t *t, const char *const *re
 
     char dl_dir[PATH_MAX];
     tr_transfer_resolve_user_dir("XDG_DOWNLOAD_DIR", "Downloads", dl_dir, sizeof(dl_dir));
+    if (!dl_dir[0]) return 0;
 
     int moved = 0;
     for (size_t i = 0; i < count; ++i) {

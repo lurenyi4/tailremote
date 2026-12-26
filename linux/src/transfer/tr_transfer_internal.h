@@ -43,6 +43,7 @@ struct tr_transfer {
     char clipboard_dir[PATH_MAX];
 };
 
+bool tr_transfer_verify_private_dir_0700(const char *path);
 void tr_transfer_resolve_user_dir(const char *env_override, const char *subdir, char *out, size_t cap);
 int tr_transfer_open_temp(const char *dir, char *out_temp_path, size_t out_cap);
 bool tr_transfer_publish_file(const char *temp_path, const char *dir, const char *leaf,

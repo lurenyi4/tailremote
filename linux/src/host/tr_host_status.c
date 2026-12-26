@@ -28,6 +28,8 @@ static void write_update_json(tr_jb_t *jb, const tr_update_info_t *upd, const ch
         if (upd->release_url[0]) tr_jb_kv_str(jb, "releaseUrl", upd->release_url);
         if (upd->pkg_url[0]) tr_jb_kv_str(jb, "pkgUrl", upd->pkg_url);
         if (upd->sha256[0]) tr_jb_kv_str(jb, "sha256", upd->sha256);
+        if (upd->sig[0]) tr_jb_kv_str(jb, "sig", upd->sig);
+        tr_jb_kv_bool(jb, "verified", upd->sig_verified);
     }
     tr_jb_obj_end(jb);
 }
@@ -87,8 +89,9 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_kv_uint(&jb, "connections", active_count);
     tr_jb_kv_str(&jb, "networkError", host->ts.error);
     tr_jb_kv_bool(&jb, "launchAtLogin", launch_at_login);
-    tr_jb_kv_bool(&jb, "remoteUnlock", host->can_unlock);
-    tr_jb_kv_bool(&jb, "canUnlock", host->can_unlock);
+    bool allow_unlock = host->can_unlock && !is_direct_req && !host->cfg.direct_mode;
+    tr_jb_kv_bool(&jb, "remoteUnlock", allow_unlock);
+    tr_jb_kv_bool(&jb, "canUnlock", allow_unlock);
     tr_jb_kv_bool(&jb, "sessionLocked", host->session_locked);
     tr_jb_kv_bool(&jb, "displayModes", cap_modes);
     tr_jb_kv_bool(&jb, "virtualDisplays", cap_vdisp);
@@ -302,11 +305,13 @@ void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn) {
     bool already_launched = false;
     bool launching = false;
     bool supported = (tr_update_platform_key() != NULL);
+    bool verified = false;
 
     pthread_mutex_lock(&host->mu);
     uint64_t now = tr_host_now_ms();
     upd = host->update;
-    if (upd.available && upd.latest[0] && supported) {
+    verified = supported && tr_update_can_install(&upd);
+    if (upd.available && upd.latest[0] && verified) {
         if (host->update_launching ||
             (host->update_launch_ms > 0 &&
              (now < host->update_launch_ms ||
@@ -329,6 +334,13 @@ void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn) {
         tailhttp_send_error(
             conn, 409,
             "Automatic updates are not available on this system. Download the latest release from GitHub.",
+            NULL, false);
+        return;
+    }
+    if (!verified) {
+        tailhttp_send_error(
+            conn, 409,
+            "Automatic updates require a verified package signature. Download the latest release from GitHub.",
             NULL, false);
         return;
     }
@@ -361,12 +373,13 @@ void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn) {
 void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
                                bool is_direct_req, bool inline_status, const char *extra_headers) {
     request_update_refresh(host);
-    static const char kFrameHeaders[] =
+    static const char kHtmlSecurityHeaders[] =
         "X-Frame-Options: DENY\r\n"
-        "Content-Security-Policy: frame-ancestors 'none'\r\n";
-    char hdr_buf[512];
+        "Referrer-Policy: no-referrer\r\n"
+        "Content-Security-Policy: " TAILHTTP_STRICT_CSP "\r\n";
+    char hdr_buf[1024];
     const char *base_hdrs = extra_headers ? extra_headers : "Cache-Control: no-store\r\n";
-    snprintf(hdr_buf, sizeof(hdr_buf), "%s%s", base_hdrs, kFrameHeaders);
+    snprintf(hdr_buf, sizeof(hdr_buf), "%s%s", base_hdrs, kHtmlSecurityHeaders);
 
     char idx_path[PATH_MAX];
     snprintf(idx_path, sizeof(idx_path), "%s/index.html", host->web_dir);
@@ -403,8 +416,9 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
     }
     html[r] = '\0';
 
-    char *script_pos = strstr(html, "<script");
-    if (!script_pos) {
+    char *inject_pos = strstr(html, "</head>");
+    if (!inject_pos) inject_pos = strstr(html, "<script");
+    if (!inject_pos) {
         tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", html, (size_t)r, hdr_buf);
         free(html);
         return;
@@ -422,9 +436,9 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
         return;
     }
 
-    const char *prefix = "<script>window.__trInitialStatus=";
-    const char *suffix = ";</script>";
-    size_t head_len = (size_t)(script_pos - html);
+    const char *prefix = "<script type=\"application/json\" id=\"tr-initial-status\">";
+    const char *suffix = "</script>";
+    size_t head_len = (size_t)(inject_pos - html);
     size_t tail_len = (size_t)r - head_len;
     size_t total = head_len + strlen(prefix) + safe_len + strlen(suffix) + tail_len;
     char *out = (char *)malloc(total + 1);
@@ -434,7 +448,7 @@ void tr_host_handle_index_html(tr_host_t *host, tailhttp_conn_t *conn, const tai
         memcpy(w, prefix, strlen(prefix)); w += strlen(prefix);
         memcpy(w, safe_json, safe_len); w += safe_len;
         memcpy(w, suffix, strlen(suffix)); w += strlen(suffix);
-        memcpy(w, script_pos, tail_len); w += tail_len;
+        memcpy(w, inject_pos, tail_len); w += tail_len;
         *w = '\0';
         tailhttp_send_bytes(conn, 200, "text/html; charset=utf-8", out, total, hdr_buf);
         free(out);

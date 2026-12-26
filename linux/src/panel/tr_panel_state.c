@@ -232,15 +232,18 @@ bool tr_panel_autostart_set_enabled(bool enable) {
     const char *exec_bin = (access("/usr/bin/tailremote", X_OK) == 0)
                                ? "/usr/bin/tailremote"
                                : "tailremote";
+    const char *web_arg = (access("/usr/share/tailremote/web/index.html", R_OK) == 0)
+                              ? " --web-dir /usr/share/tailremote/web"
+                              : "";
     FILE *fp = fopen(path, "w");
     if (!fp) return false;
     fprintf(fp,
             "[Desktop Entry]\n"
             "Type=Application\n"
             "Name=TailRemote\n"
-            "Exec=%s up\n"
+            "Exec=%s up%s\n"
             "X-GNOME-Autostart-enabled=true\n",
-            exec_bin);
+            exec_bin, web_arg);
     fclose(fp);
     return true;
 }
@@ -441,6 +444,8 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         snprintf(st->update_pkg_url, sizeof(st->update_pkg_url), "%s", upkg ? upkg : "");
         const char *usha = tr_jv_str(tr_jv_get(upd, "sha256"), NULL);
         snprintf(st->update_sha256, sizeof(st->update_sha256), "%s", usha ? usha : "");
+        const char *usig = tr_jv_str(tr_jv_get(upd, "sig"), NULL);
+        snprintf(st->update_sig, sizeof(st->update_sig), "%s", usig ? usig : "");
     } else {
         st->update_available = false;
         st->update_latest[0] = '\0';
@@ -448,6 +453,7 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         st->update_release_url[0] = '\0';
         st->update_pkg_url[0] = '\0';
         st->update_sha256[0] = '\0';
+        st->update_sig[0] = '\0';
     }
 
     const tr_jv_t *disps = tr_jv_get(root, "displays");
@@ -647,6 +653,7 @@ bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
             changed |= copy_str_changed(dst->update_release_url, sizeof(dst->update_release_url), src->update_release_url);
             changed |= copy_str_changed(dst->update_pkg_url, sizeof(dst->update_pkg_url), src->update_pkg_url);
             changed |= copy_str_changed(dst->update_sha256, sizeof(dst->update_sha256), src->update_sha256);
+            changed |= copy_str_changed(dst->update_sig, sizeof(dst->update_sig), src->update_sig);
         }
     }
 

@@ -83,6 +83,26 @@ int main(void) {
         assert(unlink(tmp_path) == 0);
     }
 
+    /* Verify /tmp fallback dir rejects symlinks and enforces 0700 mode */
+    {
+        char sym_target[] = "/tmp/tr-sym-target-XXXXXX";
+        assert(mkdtemp(sym_target) != NULL);
+        char sym_path[512];
+        snprintf(sym_path, sizeof(sym_path), "%s/link", dir);
+        assert(symlink(sym_target, sym_path) == 0);
+        assert(!tr_transfer_verify_private_dir_0700(sym_path));
+        assert(unlink(sym_path) == 0);
+
+        char loose_dir[512];
+        snprintf(loose_dir, sizeof(loose_dir), "%s/loose", dir);
+        assert(mkdir(loose_dir, 0755) == 0);
+        assert(tr_transfer_verify_private_dir_0700(loose_dir));
+        struct stat lst;
+        assert(lstat(loose_dir, &lst) == 0 && (lst.st_mode & 0777) == 0700);
+        assert(rmdir(loose_dir) == 0);
+        assert(rmdir(sym_target) == 0);
+    }
+
     tr_transfer_destroy(t);
     assert(rmdir(dir) == 0);
     printf("test_transfer_sanitize: PASS\n");

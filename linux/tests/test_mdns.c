@@ -452,6 +452,20 @@ int main(void) {
     tr_mdns_stop(ts_mdns);
     tr_mdns_stop(compete_mdns);
 
+    /* RFC 6762 §11: off-link sources and non-255 TTL port-5353 queries must be rejected */
+    struct in_addr addr_check;
+    CHECK(inet_pton(AF_INET, "8.8.8.8", &addr_check) == 1);
+    CHECK(!tr_mdns_is_allowed_source(addr_check.s_addr, 5353, 255));
+    CHECK(!tr_mdns_is_allowed_source(addr_check.s_addr, 54321, 64));
+    CHECK(inet_pton(AF_INET, "198.51.100.5", &addr_check) == 1);
+    CHECK(!tr_mdns_is_allowed_source(addr_check.s_addr, 54321, 255));
+    CHECK(inet_pton(AF_INET, "127.0.0.1", &addr_check) == 1);
+    CHECK(!tr_mdns_is_allowed_source(addr_check.s_addr, 5353, 64));
+    CHECK(tr_mdns_is_allowed_source(addr_check.s_addr, 5353, 255));
+    CHECK(tr_mdns_is_allowed_source(addr_check.s_addr, 54321, 1));
+    CHECK(inet_pton(AF_INET, "169.254.1.2", &addr_check) == 1);
+    CHECK(tr_mdns_is_allowed_source(addr_check.s_addr, 5353, 255));
+
     printf("test_mdns: ALL PASSED\n");
     return 0;
 }

@@ -323,25 +323,39 @@ static int verify_password(char *password, size_t len) {
     pam_handle_t *handle = NULL;
     int (*start)(const char *, const char *, const struct pam_conv *, pam_handle_t **) = NULL;
     int (*authenticate)(pam_handle_t *, int) = NULL;
+    int (*acct_mgmt)(pam_handle_t *, int) = NULL;
     int (*end)(pam_handle_t *, int) = NULL;
     struct passwd entry, *user = NULL;
     char userbuf[16384];
     if (lib) {
         *(void **)(&start) = dlsym(lib, "pam_start");
         *(void **)(&authenticate) = dlsym(lib, "pam_authenticate");
+        *(void **)(&acct_mgmt) = dlsym(lib, "pam_acct_mgmt");
         *(void **)(&end) = dlsym(lib, "pam_end");
     }
     struct pam_conv conversation = { password_conversation, password };
     const char *service = access("/etc/pam.d/common-auth", R_OK) == 0 ? "common-auth" : "system-auth";
-    if (start && authenticate && end && getuid() != 0 &&
+    if (start && authenticate && acct_mgmt && end && getuid() != 0 &&
         getpwuid_r(getuid(), &entry, userbuf, sizeof(userbuf), &user) == 0 && user) {
         result = start(service, user->pw_name, &conversation, &handle);
         if (result == PAM_SUCCESS) result = authenticate(handle, PAM_DISALLOW_NULL_AUTHTOK);
+        if (result == PAM_SUCCESS) result = acct_mgmt(handle, PAM_DISALLOW_NULL_AUTHTOK);
     }
     wipe(password, len);
     if (handle) end(handle, result);
     if (lib) dlclose(lib);
     return result;
+}
+
+static uint64_t unlock_backoff_ms(unsigned failures) {
+    if (failures <= 1) return 0;
+    if (failures == 2) return 2000ULL;
+    if (failures == 3) return 8000ULL;
+    if (failures == 4) return 30000ULL;
+    unsigned shift = failures - 5;
+    if (shift > 6) shift = 6;
+    uint64_t ms = 60000ULL << shift;
+    return ms > 3600000ULL ? 3600000ULL : ms;
 }
 
 static bool unlock_session(tr_host_t *host) {
@@ -372,22 +386,34 @@ void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhtt
     char password[513] = {0};
     bool valid = extract_password(req, password, sizeof(password));
     int status = 400;
+    int retry_after = 0;
     const char *message = "Enter your password.", *code = "unlock-password";
     if (!valid) goto done;
     pthread_mutex_lock(&host->mu);
     uint64_t now = tr_host_now_ms();
-    if (now - host->unlock_window_ms >= 60000) {
-        host->unlock_window_ms = now;
+    if (host->unlock_last_fail_ms > 0 && now - host->unlock_last_fail_ms >= 3600000ULL) {
         host->unlock_failures = 0;
+        host->unlock_last_fail_ms = 0;
+        host->unlock_lockout_until_ms = 0;
     }
-    bool available = host->can_unlock && !host->stopping;
-    bool limited = host->unlock_failures >= 5 || host->unlock_busy;
-    if (available && !limited) host->unlock_busy = true;
+    bool available = host->can_unlock && !host->stopping && !host->cfg.direct_mode;
+    bool locked = host->session_locked;
+    bool limited = host->unlock_busy || (host->unlock_lockout_until_ms > now);
+    if (host->unlock_lockout_until_ms > now) {
+        uint64_t rem = host->unlock_lockout_until_ms - now;
+        retry_after = (int)((rem + 999ULL) / 1000ULL);
+        if (retry_after < 1) retry_after = 1;
+    } else if (host->unlock_busy) {
+        retry_after = 2;
+    }
+    if (available && locked && !limited) host->unlock_busy = true;
     pthread_mutex_unlock(&host->mu);
     if (!available) {
         status = 409; message = "Unlock this desktop on the host."; code = "unlock-unavailable";
+    } else if (!locked) {
+        status = 409; message = "Desktop is already unlocked."; code = "unlock-not-locked";
     } else if (limited) {
-        status = 429; message = "Too many attempts. Try again in a minute."; code = "unlock-limited";
+        status = 429; message = "Too many attempts. Try again later."; code = "unlock-limited";
     } else {
 #ifdef TAILREMOTE_HAS_SDBUS
         int result = verify_password(password, sizeof(password));
@@ -396,16 +422,35 @@ void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhtt
         message = result == PAM_SUCCESS ? "Could not unlock. Try again." : "Incorrect password. Try again.";
         code = result == PAM_SUCCESS ? "unlock-failed" : "unlock-incorrect";
         pthread_mutex_lock(&host->mu);
-        if (result != PAM_SUCCESS) host->unlock_failures++;
-        else host->unlock_failures = 0;
+        uint64_t done_now = tr_host_now_ms();
+        if (result != PAM_SUCCESS) {
+            host->unlock_failures++;
+            host->unlock_last_fail_ms = done_now;
+            uint64_t delay_ms = unlock_backoff_ms(host->unlock_failures);
+            host->unlock_lockout_until_ms = delay_ms > 0 ? (done_now + delay_ms) : 0;
+        } else {
+            host->unlock_failures = 0;
+            host->unlock_last_fail_ms = 0;
+            host->unlock_lockout_until_ms = 0;
+        }
         host->unlock_busy = false;
         pthread_mutex_unlock(&host->mu);
 #else
+        pthread_mutex_lock(&host->mu);
+        host->unlock_busy = false;
+        pthread_mutex_unlock(&host->mu);
         status = 409; message = "Unlock this desktop on the host."; code = "unlock-unavailable";
 #endif
     }
 done:
     wipe(password, sizeof(password));
-    if (status == 200) tailhttp_send_json(conn, 200, "{}", 2, "Cache-Control: no-store\r\n");
-    else tailhttp_send_error(conn, status, message, code, false);
+    if (status == 200) {
+        tailhttp_send_json(conn, 200, "{}", 2, "Cache-Control: no-store\r\n");
+    } else if (status == 429 && retry_after > 0) {
+        char extra[64];
+        snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", retry_after);
+        tailhttp_send_error_headers(conn, status, message, code, false, extra);
+    } else {
+        tailhttp_send_error(conn, status, message, code, false);
+    }
 }

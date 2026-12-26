@@ -176,6 +176,7 @@ int main(int argc, char **argv) {
         .on_request = on_request_cb,
         .is_streaming = is_streaming_cb,
         .userdata = &ctx,
+        .max_conns_per_ip = 48,
     };
 
     ctx.srv = tailhttp_create(&cfg);

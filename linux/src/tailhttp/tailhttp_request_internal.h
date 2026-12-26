@@ -20,13 +20,16 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TAILHTTP_MAX_HEADER_BYTES  (64 * 1024)
-#define TAILHTTP_MAX_BODY_BYTES    (4 * 1024 * 1024)
-#define TAILHTTP_MAX_CONNS         64
-#define TAILHTTP_KEEPALIVE_IDLE_MS 15000
-#define TAILHTTP_INITIAL_IDLE_MS   30000
-#define TAILHTTP_RECV_TIMEOUT_MS   30000
-#define TAILHTTP_POLL_SLICE_MS     100
+#define TAILHTTP_MAX_HEADER_BYTES   (64 * 1024)
+#define TAILHTTP_MAX_BODY_BYTES     (4 * 1024 * 1024)
+#define TAILHTTP_MAX_CONNS          64
+#define TAILHTTP_MAX_CONNS_PER_IP   16
+#define TAILHTTP_MAX_TRAILER_LINES  16
+#define TAILHTTP_MAX_TRAILER_BYTES  4096
+#define TAILHTTP_KEEPALIVE_IDLE_MS  15000
+#define TAILHTTP_HEADER_DEADLINE_MS 15000
+#define TAILHTTP_RECV_TIMEOUT_MS    30000
+#define TAILHTTP_POLL_SLICE_MS      100
 
 typedef enum {
     PARSE_OK = 0,
@@ -35,7 +38,7 @@ typedef enum {
     PARSE_HEADER_TOO_LARGE = 3,
 } parse_status_t;
 
-
+int64_t tailhttp_monotonic_ms(void);
 ssize_t tailhttp_recv_interruptible(tailhttp_conn_t *conn, void *buf, size_t len, int timeout_ms);
 void tailhttp_free_req(tailhttp_req_t *req);
 parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t *req);

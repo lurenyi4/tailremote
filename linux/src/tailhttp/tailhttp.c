@@ -42,6 +42,54 @@ static int wait_for_request_bytes(tailhttp_conn_t *conn, int timeout_ms) {
     return 0;
 }
 
+static bool server_try_acquire_conn(tailhttp_server_t *srv, const char *peer_ip) {
+    bool ok = false;
+    pthread_mutex_lock(&srv->conn_mu);
+    if (atomic_load(&srv->active_conns) < TAILHTTP_MAX_CONNS) {
+        int empty = -1;
+        int match = -1;
+        for (int i = 0; i < TAILHTTP_MAX_CONNS; ++i) {
+            if (srv->ip_conns[i].count > 0) {
+                if (strcmp(srv->ip_conns[i].ip, peer_ip) == 0) {
+                    match = i;
+                    break;
+                }
+            } else if (empty < 0) {
+                empty = i;
+            }
+        }
+        if (match >= 0) {
+            if (srv->ip_conns[match].count < srv->max_conns_per_ip) {
+                srv->ip_conns[match].count++;
+                atomic_fetch_add(&srv->active_conns, 1);
+                ok = true;
+            }
+        } else if (empty >= 0 && srv->max_conns_per_ip > 0) {
+            snprintf(srv->ip_conns[empty].ip, sizeof(srv->ip_conns[empty].ip), "%s", peer_ip);
+            srv->ip_conns[empty].count = 1;
+            atomic_fetch_add(&srv->active_conns, 1);
+            ok = true;
+        }
+    }
+    pthread_mutex_unlock(&srv->conn_mu);
+    return ok;
+}
+
+static void server_release_conn(tailhttp_server_t *srv, const char *peer_ip) {
+    pthread_mutex_lock(&srv->conn_mu);
+    for (int i = 0; i < TAILHTTP_MAX_CONNS; ++i) {
+        if (srv->ip_conns[i].count > 0 && strcmp(srv->ip_conns[i].ip, peer_ip) == 0) {
+            srv->ip_conns[i].count--;
+            if (srv->ip_conns[i].count == 0) {
+                srv->ip_conns[i].ip[0] = '\0';
+            }
+            break;
+        }
+    }
+    atomic_fetch_sub(&srv->active_conns, 1);
+    pthread_mutex_unlock(&srv->conn_mu);
+}
+
 static void *conn_worker(void *arg) {
     tailhttp_conn_t *conn = (tailhttp_conn_t *)arg;
     tailhttp_server_t *srv = conn->srv;
@@ -63,11 +111,21 @@ static void *conn_worker(void *arg) {
 
     int req_count = 0;
     while (atomic_load_explicit(&srv->running, memory_order_relaxed)) {
-        if (conn->rx_pos >= conn->rx_len) {
-            int idle_ms = (req_count == 0) ? TAILHTTP_INITIAL_IDLE_MS : TAILHTTP_KEEPALIVE_IDLE_MS;
-            if (wait_for_request_bytes(conn, idle_ms) <= 0) {
-                break;
+        if (req_count == 0) {
+            conn->header_deadline_ms = conn->accept_ms + srv->header_timeout_ms;
+            if (conn->rx_pos >= conn->rx_len) {
+                int64_t rem = conn->header_deadline_ms - tailhttp_monotonic_ms();
+                if (rem <= 0 || wait_for_request_bytes(conn, (int)rem) <= 0) {
+                    break;
+                }
             }
+        } else {
+            if (conn->rx_pos >= conn->rx_len) {
+                if (wait_for_request_bytes(conn, TAILHTTP_KEEPALIVE_IDLE_MS) <= 0) {
+                    break;
+                }
+            }
+            conn->header_deadline_ms = tailhttp_monotonic_ms() + srv->header_timeout_ms;
         }
 
         conn->content_length = -1;
@@ -104,12 +162,17 @@ static void *conn_worker(void *arg) {
                 body_ok = false;
             } else {
                 body_accum_t acc = {0};
-                if (tailhttp_stream_body(conn, accum_chunk, &acc) != 0) {
+                int stream_rc = tailhttp_stream_body(conn, accum_chunk, &acc);
+                if (stream_rc != 0) {
                     free(acc.buf);
                     conn->keep_alive = false;
-                    tailhttp_send_error(conn, acc.overflow ? 413 : 400,
-                                        acc.overflow ? "Payload too large" : "Invalid request body",
-                                        NULL, false);
+                    if (acc.overflow) {
+                        tailhttp_send_error(conn, 413, "Payload too large", NULL, false);
+                    } else if (stream_rc == -2) {
+                        tailhttp_send_error(conn, 431, "Request header fields too large", NULL, false);
+                    } else {
+                        tailhttp_send_error(conn, 400, "Invalid request body", NULL, false);
+                    }
                     body_ok = false;
                 } else {
                     req.body = acc.buf;
@@ -134,10 +197,12 @@ static void *conn_worker(void *arg) {
     if (!conn->body_complete && conn->response_sent && !conn->send_failed) {
         shutdown(conn->fd, SHUT_WR);
     }
+    char peer_ip[64];
+    snprintf(peer_ip, sizeof(peer_ip), "%s", conn->peer_ip);
     close(conn->fd);
     free(conn->rx_buf);
     free(conn);
-    atomic_fetch_sub(&srv->active_conns, 1);
+    server_release_conn(srv, peer_ip);
     return NULL;
 }
 
@@ -168,36 +233,57 @@ static void *accept_loop(void *arg) {
             int cfd = accept(srv->listen_fd, (struct sockaddr *)&ss, &slen);
             if (cfd < 0) continue;
 
-            if (atomic_load(&srv->active_conns) >= TAILHTTP_MAX_CONNS) {
+            char peer_ip[64] = {0};
+            uint16_t peer_port = 0;
+            if (ss.ss_family == AF_INET) {
+                struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+                inet_ntop(AF_INET, &s4->sin_addr, peer_ip, sizeof(peer_ip));
+                peer_port = ntohs(s4->sin_port);
+            } else if (ss.ss_family == AF_INET6) {
+                struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+                inet_ntop(AF_INET6, &s6->sin6_addr, peer_ip, sizeof(peer_ip));
+                peer_port = ntohs(s6->sin6_port);
+            }
+
+            if (!server_try_acquire_conn(srv, peer_ip)) {
                 close(cfd);
                 continue;
             }
 
             tailhttp_conn_t *conn = (tailhttp_conn_t *)calloc(1, sizeof(*conn));
             if (!conn) {
+                server_release_conn(srv, peer_ip);
                 close(cfd);
                 continue;
             }
             conn->fd = cfd;
             conn->srv = srv;
+            conn->accept_ms = tailhttp_monotonic_ms();
             conn->rx_cap = 16384;
             conn->rx_buf = (uint8_t *)malloc(conn->rx_cap);
             if (!conn->rx_buf) {
+                server_release_conn(srv, peer_ip);
                 close(cfd);
                 free(conn);
                 continue;
             }
-            if (ss.ss_family == AF_INET) {
-                struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
-                inet_ntop(AF_INET, &s4->sin_addr, conn->peer_ip, sizeof(conn->peer_ip));
-                conn->peer_port = ntohs(s4->sin_port);
-            } else if (ss.ss_family == AF_INET6) {
-                struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
-                inet_ntop(AF_INET6, &s6->sin6_addr, conn->peer_ip, sizeof(conn->peer_ip));
-                conn->peer_port = ntohs(s6->sin6_port);
+            snprintf(conn->peer_ip, sizeof(conn->peer_ip), "%s", peer_ip);
+            conn->peer_port = peer_port;
+
+            struct sockaddr_storage lss;
+            socklen_t lslen = sizeof(lss);
+            if (getsockname(cfd, (struct sockaddr *)&lss, &lslen) == 0) {
+                if (lss.ss_family == AF_INET) {
+                    struct sockaddr_in *l4 = (struct sockaddr_in *)&lss;
+                    inet_ntop(AF_INET, &l4->sin_addr, conn->local_ip, sizeof(conn->local_ip));
+                    conn->local_port = ntohs(l4->sin_port);
+                } else if (lss.ss_family == AF_INET6) {
+                    struct sockaddr_in6 *l6 = (struct sockaddr_in6 *)&lss;
+                    inet_ntop(AF_INET6, &l6->sin6_addr, conn->local_ip, sizeof(conn->local_ip));
+                    conn->local_port = ntohs(l6->sin6_port);
+                }
             }
 
-            atomic_fetch_add(&srv->active_conns, 1);
             pthread_t th;
             pthread_attr_t attr;
             pthread_attr_init(&attr);
@@ -212,7 +298,7 @@ static void *accept_loop(void *arg) {
                 (void)pthread_attr_setstacksize(&attr, min_stack);
             }
             if (pthread_create(&th, &attr, conn_worker, conn) != 0) {
-                atomic_fetch_sub(&srv->active_conns, 1);
+                server_release_conn(srv, peer_ip);
                 close(cfd);
                 free(conn->rx_buf);
                 free(conn);
@@ -236,8 +322,11 @@ tailhttp_server_t *tailhttp_create(const tailhttp_config_t *cfg) {
     srv->on_request = cfg->on_request;
     srv->is_streaming = cfg->is_streaming;
     srv->userdata = cfg->userdata;
+    srv->header_timeout_ms = cfg->header_timeout_ms > 0 ? cfg->header_timeout_ms : TAILHTTP_HEADER_DEADLINE_MS;
+    srv->max_conns_per_ip = cfg->max_conns_per_ip > 0 ? cfg->max_conns_per_ip : TAILHTTP_MAX_CONNS_PER_IP;
     atomic_init(&srv->running, false);
     atomic_init(&srv->active_conns, 0);
+    pthread_mutex_init(&srv->conn_mu, NULL);
     return srv;
 }
 
@@ -323,6 +412,7 @@ void tailhttp_stop(tailhttp_server_t *srv) {
 void tailhttp_destroy(tailhttp_server_t *srv) {
     if (!srv) return;
     tailhttp_stop(srv);
+    pthread_mutex_destroy(&srv->conn_mu);
     free(srv);
 }
 

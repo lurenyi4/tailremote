@@ -1,6 +1,6 @@
 #include "tailhttp_request_internal.h"
 
-static int64_t monotonic_ms(void) {
+int64_t tailhttp_monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
@@ -18,12 +18,12 @@ ssize_t tailhttp_recv_interruptible(tailhttp_conn_t *conn, void *buf, size_t len
         break;
     }
 
-    int64_t deadline_ms = monotonic_ms() + timeout_ms;
+    int64_t deadline_ms = tailhttp_monotonic_ms() + timeout_ms;
     for (;;) {
         if (conn->srv && !atomic_load_explicit(&conn->srv->running, memory_order_relaxed)) {
             return -1;
         }
-        int64_t rem_ms = deadline_ms - monotonic_ms();
+        int64_t rem_ms = deadline_ms - tailhttp_monotonic_ms();
         if (rem_ms <= 0) return -1;
         int slice = rem_ms > TAILHTTP_POLL_SLICE_MS ? TAILHTTP_POLL_SLICE_MS : (int)rem_ms;
         struct pollfd pfd;
@@ -67,23 +67,33 @@ typedef enum {
     LINE_INVALID = 3,
 } line_status_t;
 
-static line_status_t conn_fill_line(tailhttp_conn_t *conn, char *line, size_t cap) {
+static line_status_t conn_fill_line(tailhttp_conn_t *conn, char *line, size_t cap, int64_t deadline_ms) {
     size_t out = 0;
     for (;;) {
         while (conn->rx_pos < conn->rx_len) {
             uint8_t b = conn->rx_buf[conn->rx_pos++];
             if (b == '\0') return LINE_INVALID;
             if (b == '\n') {
-                if (out > 0 && line[out - 1] == '\r') out--;
+                if (out == 0 || line[out - 1] != '\r') return LINE_INVALID;
+                out--;
                 line[out] = '\0';
                 return LINE_OK;
+            }
+            if (out > 0 && line[out - 1] == '\r') {
+                return LINE_INVALID;
             }
             if (out + 1 >= cap) return LINE_TOO_LONG;
             line[out++] = (char)b;
         }
         conn->rx_pos = 0;
         conn->rx_len = 0;
-        ssize_t n = tailhttp_recv_interruptible(conn, conn->rx_buf, conn->rx_cap, TAILHTTP_RECV_TIMEOUT_MS);
+        int timeout_ms = TAILHTTP_RECV_TIMEOUT_MS;
+        if (deadline_ms > 0) {
+            int64_t rem = deadline_ms - tailhttp_monotonic_ms();
+            if (rem <= 0) return LINE_EOF;
+            if (rem < timeout_ms) timeout_ms = (int)rem;
+        }
+        ssize_t n = tailhttp_recv_interruptible(conn, conn->rx_buf, conn->rx_cap, timeout_ms);
         if (n <= 0) {
             return LINE_EOF;
         }
@@ -222,7 +232,7 @@ bool tailhttp_const_time_eq(const char *a, const char *b) {
 }
 
 bool tailhttp_origin_matches(const char *origin_hdr, const char *expected_origin) {
-    if (!origin_hdr || !origin_hdr[0]) return true;
+    if (!origin_hdr || !origin_hdr[0]) return false;
     if (!expected_origin || !expected_origin[0]) return false;
     return strcasecmp(origin_hdr, expected_origin) == 0;
 }
@@ -232,9 +242,9 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
     uint8_t buf[65536];
 
     if (conn->chunked) {
-        char line[128];
+        char line[256];
         for (;;) {
-            if (conn_fill_line(conn, line, sizeof(line)) != LINE_OK) {
+            if (conn_fill_line(conn, line, sizeof(line), 0) != LINE_OK) {
                 conn->keep_alive = false;
                 return -1;
             }
@@ -256,8 +266,16 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
                 return -1;
             }
             if (chunk_size == 0) {
+                int trailer_timeout = conn->srv ? conn->srv->header_timeout_ms : TAILHTTP_HEADER_DEADLINE_MS;
+                int64_t trailer_deadline = tailhttp_monotonic_ms() + trailer_timeout;
+                size_t trailer_lines = 0;
+                size_t trailer_bytes = 0;
                 for (;;) {
-                    line_status_t ls = conn_fill_line(conn, line, sizeof(line));
+                    line_status_t ls = conn_fill_line(conn, line, sizeof(line), trailer_deadline);
+                    if (ls == LINE_TOO_LONG) {
+                        conn->keep_alive = false;
+                        return -2;
+                    }
                     if (ls != LINE_OK) {
                         conn->keep_alive = false;
                         return -1;
@@ -265,6 +283,30 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
                     if (line[0] == '\0') {
                         conn->body_complete = true;
                         return 0;
+                    }
+                    trailer_lines++;
+                    trailer_bytes += strlen(line) + 2;
+                    if (trailer_lines > TAILHTTP_MAX_TRAILER_LINES ||
+                        trailer_bytes > TAILHTTP_MAX_TRAILER_BYTES) {
+                        conn->keep_alive = false;
+                        return -2;
+                    }
+                    char *colon = strchr(line, ':');
+                    if (!colon || colon == line) {
+                        conn->keep_alive = false;
+                        return -1;
+                    }
+                    for (const char *p = line; p < colon; ++p) {
+                        if (!is_tchar((unsigned char)*p)) {
+                            conn->keep_alive = false;
+                            return -1;
+                        }
+                    }
+                    for (const char *p = colon + 1; *p; ++p) {
+                        if (is_bad_ctl((unsigned char)*p)) {
+                            conn->keep_alive = false;
+                            return -1;
+                        }
                     }
                 }
             }
@@ -282,7 +324,7 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
                 }
                 rem -= (unsigned long long)n;
             }
-            if (conn_fill_line(conn, line, sizeof(line)) != LINE_OK || line[0] != '\0') {
+            if (conn_fill_line(conn, line, sizeof(line), 0) != LINE_OK || line[0] != '\0') {
                 conn->keep_alive = false;
                 return -1;
             }
@@ -346,9 +388,12 @@ parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t
     req->content_length = -1;
     snprintf(req->peer_ip, sizeof(req->peer_ip), "%s", conn->peer_ip);
     req->peer_port = conn->peer_port;
+    snprintf(req->local_ip, sizeof(req->local_ip), "%s", conn->local_ip);
+    req->local_port = conn->local_port;
 
+    int64_t deadline_ms = conn->header_deadline_ms;
     char line[4096];
-    line_status_t rls = conn_fill_line(conn, line, sizeof(line));
+    line_status_t rls = conn_fill_line(conn, line, sizeof(line), deadline_ms);
     if (rls == LINE_EOF) return PARSE_EOF;
     if (rls == LINE_TOO_LONG) return PARSE_HEADER_TOO_LARGE;
     if (rls == LINE_INVALID) return PARSE_BAD_REQUEST;
@@ -391,7 +436,7 @@ parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t
 
     size_t total_hdr = 0;
     for (;;) {
-        line_status_t ls = conn_fill_line(conn, line, sizeof(line));
+        line_status_t ls = conn_fill_line(conn, line, sizeof(line), deadline_ms);
         if (ls == LINE_EOF) {
             tailhttp_free_req(req);
             return PARSE_EOF;
@@ -452,6 +497,8 @@ parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t
 
     bool seen_cl = false;
     bool seen_te = false;
+    bool seen_host = false;
+    bool seen_origin = false;
     for (size_t i = 0; i < req->header_count; ++i) {
         if (strcasecmp(req->headers[i].name, "Content-Length") == 0) {
             const char *cl = req->headers[i].value;
@@ -486,6 +533,18 @@ parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t
             }
             req->chunked = true;
             seen_te = true;
+        } else if (strcasecmp(req->headers[i].name, "Host") == 0) {
+            if (seen_host) {
+                tailhttp_free_req(req);
+                return PARSE_BAD_REQUEST;
+            }
+            seen_host = true;
+        } else if (strcasecmp(req->headers[i].name, "Origin") == 0) {
+            if (seen_origin) {
+                tailhttp_free_req(req);
+                return PARSE_BAD_REQUEST;
+            }
+            seen_origin = true;
         }
     }
     if (req->chunked && seen_cl) {

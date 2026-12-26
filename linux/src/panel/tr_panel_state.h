@@ -100,6 +100,7 @@ typedef struct {
     char update_release_url[320];
     char update_pkg_url[320];
     char update_sha256[65];
+    char update_sig[129];
 
     int64_t copied_until_ms;
     char toast_text[128];

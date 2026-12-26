@@ -226,6 +226,8 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
     const char *state = tr_jv_str(tr_jv_get(root, "BackendState"), "");
     snprintf(out->backend_state, sizeof(out->backend_state), "%s", state);
     out->running = (strcmp(state, "Running") == 0);
+    const tr_jv_t *tun = tr_jv_get(root, "TUN");
+    bool tun_disabled = (tr_jv_is_bool(tun) && !tun->u.b);
 
     const tr_jv_t *self = tr_jv_get(root, "Self");
     if (tr_jv_is_obj(self)) {
@@ -302,6 +304,12 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
                  out->backend_state[0] ? out->backend_state : "stopped");
         return -1;
     }
+    if (tun_disabled) {
+        out->running = false;
+        snprintf(out->error, sizeof(out->error),
+                 "Tailscale userspace networking (TUN=false) is not supported. Enable Tailscale TUN mode or use Direct Network.");
+        return -1;
+    }
     return 0;
 }
 
@@ -313,6 +321,112 @@ int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port) {
         out, https_port);
 }
 
+static bool key_has_suffix(const char *s, const char *suffix) {
+    if (!s || !suffix) return false;
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    return slen >= suflen && memcmp(s + slen - suflen, suffix, suflen) == 0;
+}
+
+static bool is_own_serve_web_entry(const tr_jv_t *web_entry, uint16_t local_port) {
+    if (!tr_jv_is_obj(web_entry)) return false;
+    const tr_jv_t *handlers = tr_jv_get(web_entry, "Handlers");
+    if (!tr_jv_is_obj(handlers) || handlers->u.obj.count != 1) return false;
+    const tr_jv_t *root_handler = tr_jv_get(handlers, "/");
+    if (!tr_jv_is_obj(root_handler)) return false;
+    if (tr_jv_get(root_handler, "Path") != NULL || tr_jv_get(root_handler, "Text") != NULL) {
+        return false;
+    }
+    const char *proxy = tr_jv_str(tr_jv_get(root_handler, "Proxy"), NULL);
+    if (!proxy || !proxy[0]) return false;
+    char expected_ip[64];
+    char expected_lh[64];
+    snprintf(expected_ip, sizeof(expected_ip), "http://127.0.0.1:%u", (unsigned)local_port);
+    snprintf(expected_lh, sizeof(expected_lh), "http://localhost:%u", (unsigned)local_port);
+    return strcmp(proxy, expected_ip) == 0 || strcmp(proxy, expected_lh) == 0;
+}
+
+tr_ts_serve_state_t tr_tailscale_evaluate_serve_config(const char *json, size_t json_len,
+                                                       const char *authority,
+                                                       uint16_t https_port,
+                                                       uint16_t local_port) {
+    if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
+    if (!json || json_len == 0) return TR_TS_SERVE_NEEDS_CONFIGURE;
+    size_t non_ws = 0;
+    for (size_t i = 0; i < json_len; ++i) {
+        char c = json[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            non_ws = 1;
+            break;
+        }
+    }
+    if (!non_ws) return TR_TS_SERVE_NEEDS_CONFIGURE;
+
+    tr_jv_t *root = tr_json_parse(json, json_len);
+    if (!tr_jv_is_obj(root)) {
+        tr_json_free(root);
+        return TR_TS_SERVE_CONFLICT;
+    }
+
+    char port_key[16];
+    char port_suffix[24];
+    snprintf(port_key, sizeof(port_key), "%u", (unsigned)https_port);
+    snprintf(port_suffix, sizeof(port_suffix), ":%u", (unsigned)https_port);
+
+    const tr_jv_t *allow_funnel = tr_jv_get(root, "AllowFunnel");
+    if (tr_jv_is_obj(allow_funnel)) {
+        for (size_t i = 0; i < allow_funnel->u.obj.count; ++i) {
+            const char *k = allow_funnel->u.obj.pairs[i].key;
+            const tr_jv_t *v = allow_funnel->u.obj.pairs[i].val;
+            if (key_has_suffix(k, port_suffix) && tr_jv_is_bool(v) && v->u.b) {
+                tr_json_free(root);
+                return TR_TS_SERVE_PUBLIC_FUNNEL;
+            }
+        }
+    }
+
+    const tr_jv_t *tcp_map = tr_jv_get(root, "TCP");
+    const tr_jv_t *raw_tcp = tr_jv_is_obj(tcp_map) ? tr_jv_get(tcp_map, port_key) : NULL;
+    bool tcp_exists = (raw_tcp != NULL && raw_tcp->type != TR_JV_NULL);
+    bool tcp_is_https = tcp_exists && tr_jv_is_obj(raw_tcp) &&
+                        tr_jv_bool(tr_jv_get(raw_tcp, "HTTPS"), false);
+    if (tcp_exists && !tcp_is_https) {
+        tr_json_free(root);
+        return TR_TS_SERVE_CONFLICT;
+    }
+
+    const tr_jv_t *web_map = tr_jv_get(root, "Web");
+    size_t port_web_count = 0;
+    bool has_current_authority = false;
+    bool all_own = true;
+    if (tr_jv_is_obj(web_map)) {
+        for (size_t i = 0; i < web_map->u.obj.count; ++i) {
+            const char *k = web_map->u.obj.pairs[i].key;
+            const tr_jv_t *v = web_map->u.obj.pairs[i].val;
+            if (!key_has_suffix(k, port_suffix)) continue;
+            port_web_count++;
+            if (authority && authority[0] && strcmp(k, authority) == 0) {
+                has_current_authority = true;
+            }
+            if (local_port != 0 && !is_own_serve_web_entry(v, local_port)) {
+                all_own = false;
+            }
+        }
+    }
+
+    tr_json_free(root);
+    if (port_web_count == 0) {
+        return tcp_exists ? TR_TS_SERVE_CONFLICT : TR_TS_SERVE_NEEDS_CONFIGURE;
+    }
+    if (!all_own) {
+        return TR_TS_SERVE_CONFLICT;
+    }
+    if (tcp_is_https && (!authority || !authority[0] || has_current_authority)) {
+        return TR_TS_SERVE_ALREADY_CONFIGURED;
+    }
+    return TR_TS_SERVE_NEEDS_CONFIGURE;
+}
+
 TR_TS_TESTABLE int tr_tailscale_serve_start_with_bin(const char *ts_bin, uint16_t local_port,
                                                      uint16_t https_port, char *err_out, size_t err_cap) {
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
@@ -322,6 +436,41 @@ TR_TS_TESTABLE int tr_tailscale_serve_start_with_bin(const char *ts_bin, uint16_
         }
         return -1;
     }
+
+    /* Inspect existing serve config before mutating it (reject public Funnel & port conflicts). */
+    {
+        const char *st_argv[] = { ts_bin, "serve", "status", "--json", NULL };
+        char *st_out = NULL;
+        size_t st_len = 0;
+        int st_rc = run_cmd_capture(st_argv, false, &st_out, &st_len, 65536);
+        if (st_rc == 0 && st_out && st_len > 0) {
+            tr_ts_serve_state_t state = tr_tailscale_evaluate_serve_config(
+                st_out, st_len, NULL, https_port, local_port);
+            free(st_out);
+            if (state == TR_TS_SERVE_PUBLIC_FUNNEL) {
+                if (err_out && err_cap > 0) {
+                    snprintf(err_out, err_cap,
+                             "Tailscale port %u is public. TailRemote requires a private Serve route.",
+                             (unsigned)https_port);
+                }
+                return -1;
+            }
+            if (state == TR_TS_SERVE_CONFLICT) {
+                if (err_out && err_cap > 0) {
+                    snprintf(err_out, err_cap,
+                             "Tailscale port %u already serves a different application.",
+                             (unsigned)https_port);
+                }
+                return -1;
+            }
+            if (state == TR_TS_SERVE_ALREADY_CONFIGURED) {
+                return 0;
+            }
+        } else {
+            free(st_out);
+        }
+    }
+
     char https_arg[32];
     char target_arg[64];
     snprintf(https_arg, sizeof(https_arg), "--https=%u", (unsigned)https_port);
@@ -379,15 +528,14 @@ bool tr_tailscale_serve_is_active(uint16_t https_port) {
     char *out = NULL;
     size_t out_len = 0;
     int rc = run_cmd_capture(argv, false, &out, &out_len, 65536);
-    if (rc != 0 || !out) {
+    if (rc != 0 || !out || out_len == 0) {
         free(out);
         return false;
     }
-    char port_key[24];
-    snprintf(port_key, sizeof(port_key), ":%u\"", (unsigned)https_port);
-    bool active = strstr(out, port_key) != NULL;
+    tr_ts_serve_state_t state = tr_tailscale_evaluate_serve_config(
+        out, out_len, NULL, https_port, 0);
     free(out);
-    return active;
+    return state == TR_TS_SERVE_ALREADY_CONFIGURED;
 }
 
 static bool ts_trimmed_bounds(const char *s, const char **start_out, size_t *len_out) {

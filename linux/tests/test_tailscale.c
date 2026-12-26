@@ -204,6 +204,87 @@ int main(void) {
     CHECK(tr_tailscale_serve_start_with_bin(path, 7442, 7443, err, sizeof(err)) == 0);
     unlink(path);
 
+    /* 6. TUN=false (userspace mode) is rejected; TUN=true and TUN=null are accepted */
+    const char *tun_false_script =
+        "#!/bin/sh\n"
+        "echo '{\"BackendState\":\"Running\",\"TUN\":false,\"Self\":{\"HostName\":\"box\",\"DNSName\":\"box.ts.net.\",\"TailscaleIPs\":[\"100.64.0.10\"]}}'\n";
+    CHECK(write_script(tmpdir, "ts_tun_false.sh", tun_false_script, path, sizeof(path)) == 0);
+    CHECK(tr_tailscale_query_with_bin(path, &st, 7443) == -1);
+    CHECK(!st.running);
+    CHECK(strstr(st.error, "TUN=false") != NULL);
+    unlink(path);
+
+    const char *tun_true_script =
+        "#!/bin/sh\n"
+        "echo '{\"BackendState\":\"Running\",\"TUN\":true,\"Self\":{\"HostName\":\"box\",\"DNSName\":\"box.ts.net.\",\"TailscaleIPs\":[\"100.64.0.10\"]}}'\n";
+    CHECK(write_script(tmpdir, "ts_tun_true.sh", tun_true_script, path, sizeof(path)) == 0);
+    CHECK(tr_tailscale_query_with_bin(path, &st, 7443) == 0);
+    CHECK(st.running);
+    unlink(path);
+
+    const char *tun_null_script =
+        "#!/bin/sh\n"
+        "echo '{\"BackendState\":\"Running\",\"TUN\":null,\"Self\":{\"HostName\":\"box\",\"DNSName\":\"box.ts.net.\",\"TailscaleIPs\":[\"100.64.0.10\"]}}'\n";
+    CHECK(write_script(tmpdir, "ts_tun_null.sh", tun_null_script, path, sizeof(path)) == 0);
+    CHECK(tr_tailscale_query_with_bin(path, &st, 7443) == 0);
+    CHECK(st.running);
+    unlink(path);
+
+    /* 7. Serve config evaluation: AllowFunnel, port conflicts, already-configured, empty */
+    const char *funnel_json = "{\"AllowFunnel\":{\"box.ts.net:7443\":true},\"TCP\":{\"7443\":{\"HTTPS\":true}}}";
+    CHECK(tr_tailscale_evaluate_serve_config(funnel_json, strlen(funnel_json), "box.ts.net:7443", 7443, 7442) == TR_TS_SERVE_PUBLIC_FUNNEL);
+
+    const char *conflict_proxy_json =
+        "{\"TCP\":{\"7443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:7443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:9999\"}}}}}";
+    CHECK(tr_tailscale_evaluate_serve_config(conflict_proxy_json, strlen(conflict_proxy_json), "box.ts.net:7443", 7443, 7442) == TR_TS_SERVE_CONFLICT);
+
+    const char *conflict_tcp_json = "{\"TCP\":{\"7443\":{\"TCPForward\":\"127.0.0.1:8080\"}}}";
+    CHECK(tr_tailscale_evaluate_serve_config(conflict_tcp_json, strlen(conflict_tcp_json), "box.ts.net:7443", 7443, 7442) == TR_TS_SERVE_CONFLICT);
+
+    const char *own_json =
+        "{\"TCP\":{\"7443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:7443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:7442\"}}}}}";
+    CHECK(tr_tailscale_evaluate_serve_config(own_json, strlen(own_json), "box.ts.net:7443", 7443, 7442) == TR_TS_SERVE_ALREADY_CONFIGURED);
+
+    const char *empty_json = "{}";
+    CHECK(tr_tailscale_evaluate_serve_config(empty_json, strlen(empty_json), "box.ts.net:7443", 7443, 7442) == TR_TS_SERVE_NEEDS_CONFIGURE);
+
+    /* 8. tr_tailscale_serve_start_with_bin refuses before running `serve --bg` when Funnel or conflict exists */
+    char marker[512];
+    snprintf(marker, sizeof(marker), "%s/serve_bg_called", tmpdir);
+    char funnel_cli[1024];
+    snprintf(funnel_cli, sizeof(funnel_cli),
+             "#!/bin/sh\n"
+             "if [ \"$1\" = 'serve' ] && [ \"$2\" = 'status' ]; then\n"
+             "  echo '{\"AllowFunnel\":{\"box.ts.net:7443\":true}}'\n"
+             "  exit 0\n"
+             "fi\n"
+             "echo called > '%s'\n"
+             "exit 0\n",
+             marker);
+    CHECK(write_script(tmpdir, "ts_funnel.sh", funnel_cli, path, sizeof(path)) == 0);
+    err[0] = '\0';
+    CHECK(tr_tailscale_serve_start_with_bin(path, 7442, 7443, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "public") != NULL);
+    CHECK(access(marker, F_OK) != 0);
+    unlink(path);
+
+    char conflict_cli[1024];
+    snprintf(conflict_cli, sizeof(conflict_cli),
+             "#!/bin/sh\n"
+             "if [ \"$1\" = 'serve' ] && [ \"$2\" = 'status' ]; then\n"
+             "  echo '{\"TCP\":{\"7443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:7443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:9999\"}}}}}'\n"
+             "  exit 0\n"
+             "fi\n"
+             "echo called > '%s'\n"
+             "exit 0\n",
+             marker);
+    CHECK(write_script(tmpdir, "ts_conflict.sh", conflict_cli, path, sizeof(path)) == 0);
+    err[0] = '\0';
+    CHECK(tr_tailscale_serve_start_with_bin(path, 7442, 7443, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "different application") != NULL);
+    CHECK(access(marker, F_OK) != 0);
+    unlink(path);
+
     tr_ts_status_free(&st);
     rmdir(tmpdir);
 

@@ -126,6 +126,8 @@ class TailHTTPContractTest(unittest.TestCase):
         (cls.web / 'index.html').write_bytes(cls.index_bytes)
         (cls.web / 'app.js').write_bytes(b'console.log("tailhttp");')
         (cls.web / 'style.css').write_bytes(b'body { margin: 0; }')
+        (cls.web / 'i18n').mkdir()
+        (cls.web / 'i18n' / 'en.json').write_bytes(b'{"hello":"world"}')
         (cls.root / 'private.txt').write_bytes(b'TOP_SECRET_OUTSIDE_WEBROOT')
         os.symlink(cls.root / 'private.txt', cls.web / 'escape.txt')
 
@@ -644,6 +646,50 @@ class TailHTTPContractTest(unittest.TestCase):
         )
         self.assertEqual(fd_after - fd_before, 0)
         self.assertLess(rss_delta_kb, 8192)
+
+    def test_12_security_framing_and_i18n(self) -> None:
+        # Strict CRLF: bare LF in request line or headers, and duplicate Host/Origin must return 400.
+        for bad in (
+            b'GET /api/ping HTTP/1.1\nHost: 127.0.0.1\r\n\r\n',
+            b'GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\n\r\n',
+            b'GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n',
+            b'POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://evil.example\r\nContent-Length: 0\r\n\r\n',
+        ):
+            with RawWire(self.port) as w:
+                w.send(bad)
+                st, _, _ = w.read_response()
+                self.assertEqual(st, 400, f'expected 400 for {bad!r}, got {st}')
+
+        # Excessive chunked trailers must be rejected with 431.
+        trailers = ''.join(f'X-Trailer-{i}: value\r\n' for i in range(20)).encode('ascii')
+        with RawWire(self.port) as w:
+            w.send(
+                b'POST /api/echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n'
+                b'0\r\n' + trailers + b'\r\n'
+            )
+            st, _, _ = w.read_response()
+            self.assertEqual(st, 431)
+
+        # Static HTML serves strict CSP and Referrer-Policy: no-referrer.
+        st, hdrs, body = self.request('/index.html')
+        self.assertEqual(st, 200)
+        self.assertEqual(body, self.index_bytes)
+        self.assertEqual(hdrs.get('referrer-policy'), 'no-referrer')
+        self.assertEqual(hdrs.get('x-frame-options'), 'DENY')
+        csp = hdrs.get('content-security-policy', '')
+        self.assertIn("default-src 'self'", csp)
+        self.assertIn("script-src 'self'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+
+        # Locale JSON files under /i18n/<lang>.json are served safely; traversal rejected.
+        st, hdrs, body = self.request('/i18n/en.json')
+        self.assertEqual(st, 200)
+        self.assertIn('application/json', hdrs.get('content-type', ''))
+        self.assertEqual(json.loads(body.decode('utf-8')), {'hello': 'world'})
+
+        st, _, body = self.request('/i18n/../../private.txt')
+        self.assertIn(st, (403, 404))
+        self.assertNotIn(b'TOP_SECRET', body)
 
 
 if __name__ == '__main__':

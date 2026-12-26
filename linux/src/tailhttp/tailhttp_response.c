@@ -291,8 +291,8 @@ int tailhttp_send_json(tailhttp_conn_t *conn, int status, const char *json, size
                               json ? json : "{}", json ? len : 2, combined);
 }
 
-int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
-                       const char *code, bool auth_required) {
+int tailhttp_send_error_headers(tailhttp_conn_t *conn, int status, const char *message,
+                                const char *code, bool auth_required, const char *extra_headers) {
     if (!conn || conn->response_sent || conn->send_failed) return -1;
     tr_jb_t jb;
     tr_jb_init(&jb, 192);
@@ -304,9 +304,14 @@ int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
     size_t len = 0;
     char *json = tr_jb_take(&jb, &len);
     int rc = tailhttp_send_json(conn, status, json ? json : "{\"error\":\"Error\"}",
-                               json ? len : 17, NULL);
+                               json ? len : 17, extra_headers);
     free(json);
     return rc;
+}
+
+int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
+                       const char *code, bool auth_required) {
+    return tailhttp_send_error_headers(conn, status, message, code, auth_required, NULL);
 }
 
 static int send_file_fallback(tailhttp_conn_t *conn, int fd, off_t offset,
@@ -473,7 +478,12 @@ int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char
     }
 
     const char *mime = tailhttp_mime_for_path(resolved);
-    const char *extra = "Cache-Control: no-cache\r\n";
+    const char *extra = (strncmp(mime, "text/html", 9) == 0)
+        ? "Cache-Control: no-cache\r\n"
+          "X-Frame-Options: DENY\r\n"
+          "Referrer-Policy: no-referrer\r\n"
+          "Content-Security-Policy: " TAILHTTP_STRICT_CSP "\r\n"
+        : "Cache-Control: no-cache\r\n";
     if (tailhttp_send_file(conn, resolved, mime, extra) != 0) {
         if (!conn->response_sent) {
             return tailhttp_send_error(conn, 404, "Not found", NULL, false);

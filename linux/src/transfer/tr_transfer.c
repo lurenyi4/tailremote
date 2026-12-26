@@ -96,7 +96,38 @@ static bool canonicalize_real_dir(const char *raw_path, char *out, size_t out_ca
     return true;
 }
 
+bool tr_transfer_verify_private_dir_0700(const char *path) {
+    if (!path || !path[0]) return false;
+    if (mkdir(path, 0700) != 0 && errno != EEXIST) return false;
+
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return false;
+
+    struct stat st, lst;
+    if (fstat(fd, &st) != 0 || lstat(path, &lst) != 0 ||
+        !S_ISDIR(st.st_mode) || S_ISLNK(lst.st_mode) ||
+        st.st_dev != lst.st_dev || st.st_ino != lst.st_ino ||
+        st.st_uid != geteuid()) {
+        close(fd);
+        return false;
+    }
+    if ((st.st_mode & 0777) != 0700) {
+        if (fchmod(fd, 0700) != 0) {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+}
+
 void tr_transfer_resolve_user_dir(const char *env_override, const char *subdir, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
     if (env_override) {
         const char *v = getenv(env_override);
         if (v && v[0] == '/') {
@@ -111,8 +142,17 @@ void tr_transfer_resolve_user_dir(const char *env_override, const char *subdir, 
         mkdir(out, 0755);
         return;
     }
-    snprintf(out, cap, "/tmp/tailremote-%s-%u", subdir, (unsigned)getuid());
-    mkdir(out, 0700);
+    char cand[PATH_MAX];
+    int n = snprintf(cand, sizeof(cand), "/tmp/tailremote-%s-%u", subdir, (unsigned)getuid());
+    if (n > 0 && (size_t)n < sizeof(cand) && tr_transfer_verify_private_dir_0700(cand)) {
+        snprintf(out, cap, "%s", cand);
+        return;
+    }
+    char tmpl[64];
+    snprintf(tmpl, sizeof(tmpl), "/tmp/tailremote-XXXXXX");
+    if (mkdtemp(tmpl) && tr_transfer_verify_private_dir_0700(tmpl)) {
+        snprintf(out, cap, "%s", tmpl);
+    }
 }
 
 static size_t bidi_utf8_len(const unsigned char *p) {
@@ -497,16 +537,31 @@ int tr_transfer_begin_upload(tr_transfer_t *t,
         tr_transfer_resolve_user_dir("XDG_DESKTOP_DIR", "Desktop", root_dir, sizeof(root_dir));
     } else if (strcmp(dest, "clipboard") == 0) {
         tr_transfer_ensure_staging_dir(t->clipboard_dir, sizeof(t->clipboard_dir));
+        if (!t->clipboard_dir[0]) {
+            if (http_status) *http_status = 500;
+            if (err_out) snprintf(err_out, err_cap, "Clipboard staging directory unavailable.");
+            return -1;
+        }
         bool have_tid = sanitize_transfer_id(transfer_id, tid_clean, sizeof(tid_clean));
         tr_transfer_prune_staging(t->clipboard_dir, 600, have_tid ? tid_clean : NULL);
         if (have_tid) {
             snprintf(root_dir, sizeof(root_dir), "%s/%s", t->clipboard_dir, tid_clean);
-            mkdir(root_dir, 0700);
+            if (!tr_transfer_verify_private_dir_0700(root_dir)) {
+                if (http_status) *http_status = 500;
+                if (err_out) snprintf(err_out, err_cap, "Could not prepare clipboard staging directory.");
+                return -1;
+            }
         } else {
             snprintf(root_dir, sizeof(root_dir), "%s", t->clipboard_dir);
         }
     } else {
         tr_transfer_resolve_user_dir("XDG_DOWNLOAD_DIR", "Downloads", root_dir, sizeof(root_dir));
+    }
+
+    if (!root_dir[0]) {
+        if (http_status) *http_status = 500;
+        if (err_out) snprintf(err_out, err_cap, "Upload destination directory unavailable.");
+        return -1;
     }
 
     char leaf[256];

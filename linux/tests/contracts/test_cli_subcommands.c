@@ -1,5 +1,6 @@
 #include "tr_json.h"
 #include "tr_settings.h"
+#include "../test_https_helper.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -39,6 +40,7 @@ typedef struct {
 
 typedef struct {
     int srv_fd;
+    SSL_CTX *ssl_ctx;
     atomic_bool stop;
     const char *body;
 } http_stub_t;
@@ -49,7 +51,7 @@ static struct {
     http_stub_t stub;
     pthread_t stub_th;
     bool stub_started;
-} g_clean = { .child_pid = 0, .stub = { .srv_fd = -1 } };
+} g_clean = { .child_pid = 0, .stub = { .srv_fd = -1, .ssl_ctx = NULL } };
 
 static void nap_ms(int ms) {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -97,6 +99,10 @@ static void cleanup_all(void) {
     if (g_clean.stub.srv_fd >= 0) {
         close(g_clean.stub.srv_fd);
         g_clean.stub.srv_fd = -1;
+    }
+    if (g_clean.stub.ssl_ctx) {
+        SSL_CTX_free(g_clean.stub.ssl_ctx);
+        g_clean.stub.ssl_ctx = NULL;
     }
     if (g_clean.tmpdir[0]) {
         static const char *const k_files[] = {
@@ -269,16 +275,7 @@ static void *http_stub_thread(void *arg) {
         if (poll(&pfd, 1, 50) <= 0) continue;
         int cfd = accept(st->srv_fd, NULL, NULL);
         if (cfd < 0) continue;
-        char req[1024];
-        (void)recv(cfd, req, sizeof(req), 0);
-        const char *body = st->body ? st->body : "{}";
-        char resp[1024];
-        int n = snprintf(resp, sizeof(resp),
-                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                         "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                         strlen(body), body);
-        if (n > 0) (void)send(cfd, resp, (size_t)n, 0);
-        close(cfd);
+        test_https_serve_json(st->ssl_ctx, cfd, st->body ? st->body : "{}");
     }
     return NULL;
 }
@@ -709,8 +706,8 @@ static void test_update_check(const char *bin, const char *path_nosd) {
     CHECK(strstr(r.err, "Unknown option: --bogus") != NULL);
 
     uint16_t closed_port = pick_unused_port();
-    char url_env[128], path_env[320];
-    snprintf(url_env, sizeof(url_env), "TAILREMOTE_UPDATE_URL=http://127.0.0.1:%u/latest.json",
+    char url_env[128], path_env[320], ca_env[320], ca_path[300];
+    snprintf(url_env, sizeof(url_env), "TAILREMOTE_UPDATE_URL=https://127.0.0.1:%u/latest.json",
              (unsigned)closed_port);
     snprintf(path_env, sizeof(path_env), "PATH=%s", path_nosd);
     const char *env_offline[] = { url_env, path_env, NULL };
@@ -718,6 +715,11 @@ static void test_update_check(const char *bin, const char *path_nosd) {
     run_cli(bin, a_check, env_offline, &r);
     CHECK(r.exit_code == 1);
     CHECK(strstr(r.err, "Could not check for updates.") != NULL);
+
+    snprintf(ca_path, sizeof(ca_path), "%s/ca.pem", g_clean.tmpdir);
+    g_clean.stub.ssl_ctx = test_https_create_ctx(ca_path);
+    CHECK(g_clean.stub.ssl_ctx != NULL);
+    snprintf(ca_env, sizeof(ca_env), "CURL_CA_BUNDLE=%s", ca_path);
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(srv >= 0);
@@ -738,9 +740,16 @@ static void test_update_check(const char *bin, const char *path_nosd) {
     CHECK(pthread_create(&g_clean.stub_th, NULL, http_stub_thread, &g_clean.stub) == 0);
     g_clean.stub_started = true;
 
+    /* Plaintext HTTP manifest URL MUST be refused */
     snprintf(url_env, sizeof(url_env), "TAILREMOTE_UPDATE_URL=http://127.0.0.1:%u/latest.json",
              (unsigned)srv_port);
-    const char *env_live[] = { url_env, path_env, NULL };
+    const char *env_plain[] = { url_env, path_env, ca_env, NULL };
+    run_cli(bin, a_check, env_plain, &r);
+    CHECK(r.exit_code == 1);
+
+    snprintf(url_env, sizeof(url_env), "TAILREMOTE_UPDATE_URL=https://127.0.0.1:%u/latest.json",
+             (unsigned)srv_port);
+    const char *env_live[] = { url_env, path_env, ca_env, NULL };
 
     run_cli(bin, a_check, env_live, &r);
     CHECK(r.exit_code == 0);
@@ -754,6 +763,7 @@ static void test_update_check(const char *bin, const char *path_nosd) {
     CHECK(strstr(r.out, "Current:") != NULL);
     CHECK(strstr(r.out, "Latest:   9.9.9") != NULL);
     CHECK(strstr(r.out, "Release:  https://github.com/LewisOrton/tailremote/releases/tag/v9.9.9") != NULL);
+    (void)unlink(ca_path);
 }
 
 int main(int argc, char **argv) {

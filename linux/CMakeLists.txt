@@ -4,6 +4,7 @@ project(TailRemoteLinux LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(CheckCCompilerFlag)
 include(CheckLinkerFlag)
@@ -19,6 +20,7 @@ endif()
 check_linker_flag(C "-Wl,-z,pack-relative-relocs" TR_HAVE_LD_PACK_REL)
 
 # Reuse shared pure-C11 TailRTC with system OpenSSL 3
+find_package(OpenSSL 3.0 REQUIRED)
 set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(TAILRTC_CRYPTO_BACKEND "openssl" CACHE STRING "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
@@ -86,6 +88,8 @@ target_include_directories(tailopus PUBLIC
   "${TR_SHARED_DIR}"
 )
 target_compile_options(tailopus PRIVATE
+  -fPIE -fstack-protector-strong
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>
   $<$<CONFIG:Release>:${TR_RELEASE_OPT_FLAG}>
   $<$<NOT:$<CONFIG:Release>>:-O2>
   -ffunction-sections -fdata-sections
@@ -105,6 +109,8 @@ target_include_directories(tailhttp
 target_compile_definitions(tailhttp PRIVATE _GNU_SOURCE)
 target_compile_options(tailhttp PRIVATE
   -Wall -Wextra -Werror
+  -fPIE -fstack-protector-strong
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>
   $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   $<$<CONFIG:Release>:${TR_RELEASE_OPT_FLAG} -ffunction-sections -fdata-sections -fvisibility=hidden -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -fno-ident -fmerge-all-constants>
   $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
@@ -233,6 +239,8 @@ target_compile_definitions(tailremote PRIVATE
 )
 target_compile_options(tailremote PRIVATE
   -Wall -Wextra -Werror
+  -fPIE -fstack-protector-strong
+  $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>
   $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   $<$<CONFIG:Release>:${TR_RELEASE_OPT_FLAG} -ffunction-sections -fdata-sections -fvisibility=hidden -fno-exceptions -fno-unwind-tables -fno-asynchronous-unwind-tables -fomit-frame-pointer -fno-ident -fmerge-all-constants>
   $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
@@ -243,6 +251,8 @@ set_source_files_properties(src/encoder/tr_sw_csc.c PROPERTIES
 set_source_files_properties(${TR_WL_GENERATED_SRCS} PROPERTIES COMPILE_OPTIONS "-Wno-unused-parameter")
 
 target_link_options(tailremote PRIVATE
+  -pie
+  -Wl,-z,relro,-z,now
   $<$<CONFIG:Release>:-Wl,--gc-sections -Wl,--as-needed -Wl,--build-id=none>
   $<$<AND:$<CONFIG:Release>,$<BOOL:${TR_HAVE_LD_PACK_REL}>>:-Wl,-z,pack-relative-relocs>
   $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
@@ -251,6 +261,7 @@ target_link_libraries(tailremote PRIVATE
   tailrtc
   tailopus
   tailhttp
+  OpenSSL::Crypto
   PkgConfig::WAYLAND_CLIENT
   dl
   pthread
@@ -331,7 +342,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_update_check PRIVATE pthread m)
+  target_link_libraries(test_update_check PRIVATE OpenSSL::SSL OpenSSL::Crypto pthread m)
   add_test(NAME test_update_check COMMAND test_update_check $<TARGET_FILE:tailremote>)
 
   add_executable(test_wol
@@ -406,7 +417,7 @@ if(BUILD_TESTING)
     -Wall -Wextra -Werror
     $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
   )
-  target_link_libraries(test_cli_subcommands PRIVATE pthread)
+  target_link_libraries(test_cli_subcommands PRIVATE OpenSSL::SSL OpenSSL::Crypto pthread)
   add_test(NAME test_cli_subcommands COMMAND test_cli_subcommands $<TARGET_FILE:tailremote>)
 
   add_executable(test_vaapi_hevc_geom

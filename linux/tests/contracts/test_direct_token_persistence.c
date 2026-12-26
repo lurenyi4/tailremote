@@ -56,8 +56,9 @@ void tr_host_peers_cancel(tr_host_t *host) { (void)host; }
 void tr_host_peers_stop(tr_host_t *host) { (void)host; }
 
 const char *tr_update_platform_key(void) { return NULL; }
-bool tr_update_launch_terminal(const char *v, const char *u, const char *s) {
-    (void)v; (void)u; (void)s; return false;
+bool tr_update_can_install(const tr_update_info_t *info) { (void)info; return false; }
+bool tr_update_launch_terminal(const char *v, const char *u, const char *s, const char *sig) {
+    (void)v; (void)u; (void)s; (void)sig; return false;
 }
 bool tr_update_refresh_if_stale(const char *v, const atomic_bool *stop, tr_update_info_t *info,
                                 uint64_t *checked, uint64_t now, uint64_t min_age) {
@@ -78,7 +79,7 @@ static void cleanup_settings_dir(const char *dir, const char *cfg_dir, const cha
     (void)rmdir(dir);
 }
 
-static void test_fresh_normal_mode_persists_token_across_restarts(void) {
+static void test_fresh_normal_mode_keeps_direct_disabled_without_tailscale(void) {
     char tmpl[] = "/tmp/tr-direct-tok-XXXXXX";
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
@@ -96,39 +97,29 @@ static void test_fresh_normal_mode_persists_token_across_restarts(void) {
     cfg.port = 7442;
     cfg.https_port = TR_TS_DEFAULT_HTTPS_PORT;
 
+    /* Even when Tailscale is absent, Direct Mode must NOT auto-enable silently. */
     tr_host_t *h1 = tr_host_create(&cfg);
     assert(h1 != NULL);
-    char tok1[65];
-    snprintf(tok1, sizeof(tok1), "%s", tr_host_direct_token(h1));
-    assert(tr_host_is_short_direct_token(tok1));
+    assert(!h1->direct_want_enabled);
     tr_host_destroy(h1);
 
     struct stat st;
-    assert(lstat(settings_path, &st) == 0);
-    assert((st.st_mode & 0777) == 0600);
+    assert(lstat(settings_path, &st) != 0);
 
     tr_direct_settings_t ds;
     tr_settings_load_direct(&ds);
-    assert(ds.has_enabled && ds.enabled);
-    assert(ds.port == TR_DIRECT_DEFAULT_PORT);
-    assert(strcmp(ds.token, tok1) == 0);
+    assert(!ds.has_enabled);
+    assert(!tr_settings_resolve_direct_enabled(&ds, false));
+    assert(!tr_settings_resolve_direct_enabled(&ds, true));
 
-    tr_host_t *h2 = tr_host_create(&cfg);
-    assert(h2 != NULL);
-    assert(strcmp(tr_host_direct_token(h2), tok1) == 0);
-    tr_host_destroy(h2);
-
-    /* Ephemeral --direct mode must not overwrite the saved settings.json token. */
+    /* Ephemeral --direct mode still works and must not create settings.json. */
     tr_host_config_t direct_cfg = cfg;
     direct_cfg.direct_mode = true;
     tr_host_t *h3 = tr_host_create(&direct_cfg);
     assert(h3 != NULL);
     assert(tr_host_is_short_direct_token(tr_host_direct_token(h3)));
     tr_host_destroy(h3);
-
-    tr_settings_load_direct(&ds);
-    assert(ds.has_enabled && ds.enabled);
-    assert(strcmp(ds.token, tok1) == 0);
+    assert(lstat(settings_path, &st) != 0);
 
     unsetenv("TAILREMOTE_SETTINGS_PATH");
     cleanup_settings_dir(dir, cfg_dir, settings_path);
@@ -234,7 +225,7 @@ static void test_preconfigured_token_and_ephemeral_fresh_setup(void) {
 }
 
 int main(void) {
-    test_fresh_normal_mode_persists_token_across_restarts();
+    test_fresh_normal_mode_keeps_direct_disabled_without_tailscale();
     test_enabled_without_token_preserves_port_and_persists_token();
     test_preconfigured_token_and_ephemeral_fresh_setup();
     printf("test_direct_token_persistence: PASS\n");

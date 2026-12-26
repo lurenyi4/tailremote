@@ -36,6 +36,9 @@ bool tr_host_refresh_tailscale_state(tr_host_t *host, bool force_query) {
     }
 
     if (fresh.running && fresh.url[0] != '\0') {
+        if (!no_serve && serve_started && !tr_tailscale_serve_is_active(https_port)) {
+            serve_started = false;
+        }
         if (!no_serve && !serve_started) {
             char serr[256] = {0};
             int serve_rc = tr_tailscale_serve_start(bound_port, https_port, serr, sizeof(serr));

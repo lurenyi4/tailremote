@@ -3,6 +3,7 @@
 #include "tr_proc.h"
 
 #include <ctype.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -173,14 +174,37 @@ bool tr_update_semver_is_newer(const char *remote, const char *local) {
     return compare_prerelease(r.prerelease, l.prerelease) > 0;
 }
 
+static int hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static bool has_forbidden_pct_or_traversal(const char *s, size_t start, size_t len) {
+    for (size_t i = start; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\\') return true;
+        if (c == '.' && i + 1 < len && s[i + 1] == '.') return true;
+        if (c == '%') {
+            if (i + 2 >= len) return true;
+            int hi = hex_val((unsigned char)s[i + 1]);
+            int lo = hex_val((unsigned char)s[i + 2]);
+            if (hi < 0 || lo < 0) return true;
+            unsigned char dec = (unsigned char)((hi << 4) | lo);
+            if (dec == '.' || dec == '/' || dec == '\\' || dec == '\0' || dec <= 0x20 || dec >= 0x7F) {
+                return true;
+            }
+            i += 2;
+        }
+    }
+    return false;
+}
+
 bool tr_update_is_safe_url(const char *url) {
     if (!url) return false;
-    size_t prefix = 0;
-    if (strncmp(url, "https://", 8) == 0) {
-        prefix = 8;
-    } else if (strncmp(url, "http://", 7) == 0) {
-        prefix = 7;
-    } else {
+    const size_t prefix = 8;
+    if (strncmp(url, "https://", prefix) != 0) {
         return false;
     }
     size_t len = strlen(url);
@@ -197,6 +221,7 @@ bool tr_update_is_safe_url(const char *url) {
             break;
         }
     }
+    if (has_forbidden_pct_or_traversal(url, prefix, len)) return false;
     return true;
 }
 
@@ -213,10 +238,24 @@ static bool normalize_sha256_hex(const char *raw, char out[65]) {
     return true;
 }
 
-static bool is_trusted_pkg_url(const char *url) {
+bool tr_update_is_trusted_pkg_url(const char *url) {
     if (!tr_update_is_safe_url(url)) return false;
-    return strncmp(url, "https://github.com/LewisOrton/tailremote/releases/download/", 59) == 0 ||
-           strncmp(url, "https://dl.tailremote.com/releases/", 35) == 0;
+    size_t prefix_len = 0;
+    if (strncmp(url, "https://github.com/LewisOrton/tailremote/releases/download/", 59) == 0) {
+        prefix_len = 59;
+    } else if (strncmp(url, "https://dl.tailremote.com/releases/", 35) == 0) {
+        prefix_len = 35;
+    } else {
+        return false;
+    }
+    size_t len = strlen(url);
+    if (len <= prefix_len || url[prefix_len] == '/') return false;
+    for (size_t i = 8; i < len; ++i) {
+        unsigned char c = (unsigned char)url[i];
+        if (c == '?' || c == '#' || c == '@' || c == '\\') return false;
+        if (c == '/' && i + 1 < len && url[i + 1] == '/') return false;
+    }
+    return true;
 }
 
 static bool is_deb_platform(const char *platform_key) {
@@ -231,6 +270,157 @@ static bool is_arch_platform(const char *platform_key) {
 
 static bool is_supported_platform(const char *platform_key) {
     return is_deb_platform(platform_key) || is_arch_platform(platform_key);
+}
+
+static bool decode_hex_bytes(const char *hex, uint8_t *out, size_t byte_len) {
+    if (!hex || !out || strlen(hex) != byte_len * 2) return false;
+    for (size_t i = 0; i < byte_len; ++i) {
+        int hi = hex_val((unsigned char)hex[i * 2]);
+        int lo = hex_val((unsigned char)hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static bool decode_ed25519_sig(const char *sig, uint8_t out[64]) {
+    if (!sig || !sig[0] || !out) return false;
+    size_t len = strlen(sig);
+    if (len == 128) {
+        return decode_hex_bytes(sig, out, 64);
+    }
+    /* Standard base64 encoding of 64 bytes is 88 chars (ending with "==") or 86 unpadded. */
+    if (len != 88 && len != 86) return false;
+    if (len == 88 && (sig[86] != '=' || sig[87] != '=')) return false;
+    size_t out_pos = 0;
+    for (size_t i = 0; i < 84; i += 4) {
+        int v0 = b64_val((unsigned char)sig[i]);
+        int v1 = b64_val((unsigned char)sig[i + 1]);
+        int v2 = b64_val((unsigned char)sig[i + 2]);
+        int v3 = b64_val((unsigned char)sig[i + 3]);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return false;
+        uint32_t triple = ((uint32_t)v0 << 18) | ((uint32_t)v1 << 12) |
+                          ((uint32_t)v2 << 6) | (uint32_t)v3;
+        out[out_pos++] = (uint8_t)((triple >> 16) & 0xFFu);
+        out[out_pos++] = (uint8_t)((triple >> 8) & 0xFFu);
+        out[out_pos++] = (uint8_t)(triple & 0xFFu);
+    }
+    int l0 = b64_val((unsigned char)sig[84]);
+    int l1 = b64_val((unsigned char)sig[85]);
+    if (l0 < 0 || l1 < 0 || (l1 & 0x0F) != 0) return false;
+    out[out_pos++] = (uint8_t)((l0 << 2) | (l1 >> 4));
+    return out_pos == 64;
+}
+
+static bool load_pinned_pubkey(uint8_t out[32]) {
+    memset(out, 0, 32);
+#ifdef TR_UPDATE_PINNED_ED25519_PUBKEY_HEX
+    if (!decode_hex_bytes(TR_UPDATE_PINNED_ED25519_PUBKEY_HEX, out, 32)) {
+        memset(out, 0, 32);
+        return false;
+    }
+    uint8_t acc = 0;
+    for (size_t i = 0; i < 32; ++i) acc |= out[i];
+    return acc != 0;
+#else
+    return false;
+#endif
+}
+
+static bool format_canonical_pkg_url(const char *norm_ver, const char *platform_key,
+                                     char *out, size_t cap) {
+    if (!norm_ver || !is_supported_platform(platform_key) || !out || cap == 0) return false;
+    int n = 0;
+    if (is_deb_platform(platform_key)) {
+        const char *deb_arch = strcmp(platform_key, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
+        n = snprintf(out, cap,
+                     "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote_%s_%s.deb",
+                     norm_ver, norm_ver, deb_arch);
+    } else {
+        n = snprintf(out, cap,
+                     "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
+                     norm_ver, norm_ver);
+    }
+    return n > 0 && (size_t)n < cap && tr_update_is_trusted_pkg_url(out);
+}
+
+bool tr_update_verify_pkg_signature_with_key(const char *platform_key,
+                                             const char *latest_version,
+                                             const char *pkg_url,
+                                             const char *sha256,
+                                             const char *sig,
+                                             const uint8_t pubkey[32]) {
+    if (!pubkey || !is_supported_platform(platform_key) || !sig || !sig[0]) return false;
+    uint8_t key_or = 0;
+    for (size_t i = 0; i < 32; ++i) key_or |= pubkey[i];
+    if (key_or == 0) return false;
+
+    tr_semver_t parsed;
+    char norm_ver[64];
+    if (!latest_version || !parse_semver_strict(latest_version, &parsed, norm_ver, sizeof(norm_ver))) {
+        return false;
+    }
+
+    char url_buf[320];
+    if (pkg_url && pkg_url[0]) {
+        if (!tr_update_is_trusted_pkg_url(pkg_url)) return false;
+        snprintf(url_buf, sizeof(url_buf), "%s", pkg_url);
+    } else if (!format_canonical_pkg_url(norm_ver, platform_key, url_buf, sizeof(url_buf))) {
+        return false;
+    }
+
+    char sha_norm[65];
+    if (!normalize_sha256_hex(sha256, sha_norm)) return false;
+
+    uint8_t sig_bytes[64];
+    if (!decode_ed25519_sig(sig, sig_bytes)) return false;
+
+    char msg[640];
+    int mlen = snprintf(msg, sizeof(msg),
+                        "tailremote-update-v1\n%s\n%s\n%s\n%s\n",
+                        platform_key, norm_ver, sha_norm, url_buf);
+    if (mlen <= 0 || (size_t)mlen >= sizeof(msg)) return false;
+
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, pubkey, 32);
+    if (!pkey) return false;
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    bool ok = false;
+    if (mctx &&
+        EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) == 1 &&
+        EVP_DigestVerify(mctx, sig_bytes, sizeof(sig_bytes),
+                         (const unsigned char *)msg, (size_t)mlen) == 1) {
+        ok = true;
+    }
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+bool tr_update_verify_pkg_signature(const char *platform_key,
+                                    const char *latest_version,
+                                    const char *pkg_url,
+                                    const char *sha256,
+                                    const char *sig) {
+    uint8_t pubkey[32];
+    if (!load_pinned_pubkey(pubkey)) return false;
+    return tr_update_verify_pkg_signature_with_key(
+        platform_key, latest_version, pkg_url, sha256, sig, pubkey);
+}
+
+bool tr_update_can_install(const tr_update_info_t *info) {
+    if (!info || !info->available || !info->latest[0]) return false;
+    const char *plat = tr_update_platform_key();
+    if (!plat) return false;
+    return tr_update_verify_pkg_signature(plat, info->latest, info->pkg_url, info->sha256, info->sig);
 }
 
 const char *tr_update_platform_key_at(const char *root_dir) {
@@ -396,13 +586,23 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
         if (!pkg || !pkg[0]) {
             pkg = tr_jv_str(tr_jv_get(linux_plat, "url"), NULL);
         }
-        if (pkg && tr_update_is_safe_url(pkg)) {
+        if (pkg && tr_update_is_trusted_pkg_url(pkg)) {
             snprintf(out->pkg_url, sizeof(out->pkg_url), "%s", pkg);
         }
         const char *sha = tr_jv_str(tr_jv_get(linux_plat, "sha256"), NULL);
         if (sha) {
             (void)normalize_sha256_hex(sha, out->sha256);
         }
+        const char *sig = tr_jv_str(tr_jv_get(linux_plat, "sig"), NULL);
+        if (!sig || !sig[0]) {
+            sig = tr_jv_str(tr_jv_get(linux_plat, "signature"), NULL);
+        }
+        uint8_t sig_tmp[64];
+        if (sig && decode_ed25519_sig(sig, sig_tmp)) {
+            snprintf(out->sig, sizeof(out->sig), "%s", sig);
+        }
+        out->sig_verified = tr_update_verify_pkg_signature(
+            platform_key, out->latest, out->pkg_url, out->sha256, out->sig);
     }
 
     tr_json_free(root);
@@ -416,9 +616,11 @@ bool tr_update_parse_manifest(const char *json, size_t json_len,
                                                  tr_update_platform_key(), out);
 }
 
-bool tr_update_format_command_for_platform(const char *latest_version, const char *pkg_url,
-                                           const char *sha256, const char *platform_key,
-                                           char *out, size_t cap) {
+bool tr_update_format_command_for_platform_with_key(const char *latest_version, const char *pkg_url,
+                                                    const char *sha256, const char *sig,
+                                                    const char *platform_key,
+                                                    const uint8_t pubkey[32],
+                                                    char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';
 
@@ -436,33 +638,38 @@ bool tr_update_format_command_for_platform(const char *latest_version, const cha
     bool is_deb = is_deb_platform(plat);
 
     char url_buf[320];
-    if (pkg_url && is_trusted_pkg_url(pkg_url)) {
+    if (pkg_url && pkg_url[0]) {
+        if (!tr_update_is_trusted_pkg_url(pkg_url)) {
+            return false;
+        }
         snprintf(url_buf, sizeof(url_buf), "%s", pkg_url);
-    } else if (is_deb) {
-        const char *deb_arch = strcmp(plat, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
-        snprintf(url_buf, sizeof(url_buf),
-                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote_%s_%s.deb",
-                 norm_ver, norm_ver, deb_arch);
-    } else {
-        snprintf(url_buf, sizeof(url_buf),
-                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
-                 norm_ver, norm_ver);
+    } else if (!format_canonical_pkg_url(norm_ver, plat, url_buf, sizeof(url_buf))) {
+        return false;
     }
 
+    /* Fail CLOSED when sha256 is missing, empty, or malformed. */
     char sha_norm[65];
-    char sha_clause[144] = { 0 };
-    if (sha256 && normalize_sha256_hex(sha256, sha_norm)) {
-        snprintf(sha_clause, sizeof(sha_clause),
-                 "printf '%%s  %%s\\n' '%s' \"$f\" | sha256sum -c - && ",
-                 sha_norm);
+    if (!sha256 || !normalize_sha256_hex(sha256, sha_norm)) {
+        return false;
     }
+
+    /* Fail CLOSED unless cryptographic Ed25519 signature verifies against trusted key. */
+    if (!tr_update_verify_pkg_signature_with_key(plat, norm_ver, url_buf, sha_norm, sig, pubkey)) {
+        return false;
+    }
+
+    char sha_clause[144];
+    snprintf(sha_clause, sizeof(sha_clause),
+             "printf '%%s  %%s\\n' '%s' \"$f\" | sha256sum -c - && ",
+             sha_norm);
 
     int n = 0;
     if (is_deb) {
         const char *deb_arch = strcmp(plat, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
         n = snprintf(out, cap,
                      "d=$(mktemp -d) && (trap 'rm -rf \"$d\"' EXIT; "
-                     "f=\"$d/tailremote-%s-%s.deb\"; curl -fsSL -o \"$f\" '%s' && "
+                     "f=\"$d/tailremote-%s-%s.deb\"; "
+                     "curl -fsSL --path-as-is --proto '=https' --proto-redir '=https' -o \"$f\" '%s' && "
                      "%ssudo apt-get install -y \"$f\" && "
                      "systemctl --user daemon-reload && "
                      "(! systemctl --user is-enabled --quiet tailremote-host.service || "
@@ -472,7 +679,8 @@ bool tr_update_format_command_for_platform(const char *latest_version, const cha
     } else {
         n = snprintf(out, cap,
                      "d=$(mktemp -d) && (trap 'rm -rf \"$d\"' EXIT; "
-                     "f=\"$d/tailremote-%s-1-x86_64.pkg.tar.zst\"; curl -fsSL -o \"$f\" '%s' && "
+                     "f=\"$d/tailremote-%s-1-x86_64.pkg.tar.zst\"; "
+                     "curl -fsSL --path-as-is --proto '=https' --proto-redir '=https' -o \"$f\" '%s' && "
                      "%ssudo pacman -U \"$f\" && "
                      "systemctl --user daemon-reload && "
                      "(! systemctl --user is-enabled --quiet tailremote-host.service || "
@@ -480,12 +688,28 @@ bool tr_update_format_command_for_platform(const char *latest_version, const cha
                      "systemctl --user restart tailremote-host.service)",
                      norm_ver, url_buf, sha_clause);
     }
-    return n > 0 && (size_t)n < cap;
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+bool tr_update_format_command_for_platform(const char *latest_version, const char *pkg_url,
+                                           const char *sha256, const char *sig,
+                                           const char *platform_key,
+                                           char *out, size_t cap) {
+    if (out && cap > 0) out[0] = '\0';
+    uint8_t pubkey[32];
+    if (!load_pinned_pubkey(pubkey)) return false;
+    return tr_update_format_command_for_platform_with_key(
+        latest_version, pkg_url, sha256, sig, platform_key, pubkey, out, cap);
 }
 
 bool tr_update_format_command(const char *latest_version, const char *pkg_url,
-                              const char *sha256, char *out, size_t cap) {
-    return tr_update_format_command_for_platform(latest_version, pkg_url, sha256,
+                              const char *sha256, const char *sig,
+                              char *out, size_t cap) {
+    return tr_update_format_command_for_platform(latest_version, pkg_url, sha256, sig,
                                                  tr_update_platform_key(), out, cap);
 }
 
@@ -527,11 +751,13 @@ bool tr_update_build_terminal_argv(const char *term, const char *cmd, const char
     return true;
 }
 
-bool tr_update_launch_terminal_for_platform(const char *latest_version, const char *pkg_url,
-                                            const char *sha256, const char *platform_key) {
+bool tr_update_launch_terminal_for_platform_with_key(const char *latest_version, const char *pkg_url,
+                                                     const char *sha256, const char *sig,
+                                                     const char *platform_key,
+                                                     const uint8_t pubkey[32]) {
     char cmd[1024];
-    if (!tr_update_format_command_for_platform(latest_version, pkg_url, sha256, platform_key,
-                                               cmd, sizeof(cmd))) {
+    if (!tr_update_format_command_for_platform_with_key(latest_version, pkg_url, sha256, sig,
+                                                        platform_key, pubkey, cmd, sizeof(cmd))) {
         return false;
     }
     char script[1152];
@@ -565,9 +791,18 @@ bool tr_update_launch_terminal_for_platform(const char *latest_version, const ch
     return false;
 }
 
+bool tr_update_launch_terminal_for_platform(const char *latest_version, const char *pkg_url,
+                                            const char *sha256, const char *sig,
+                                            const char *platform_key) {
+    uint8_t pubkey[32];
+    if (!load_pinned_pubkey(pubkey)) return false;
+    return tr_update_launch_terminal_for_platform_with_key(
+        latest_version, pkg_url, sha256, sig, platform_key, pubkey);
+}
+
 bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
-                               const char *sha256) {
-    return tr_update_launch_terminal_for_platform(latest_version, pkg_url, sha256,
+                               const char *sha256, const char *sig) {
+    return tr_update_launch_terminal_for_platform(latest_version, pkg_url, sha256, sig,
                                                   tr_update_platform_key());
 }
 
@@ -588,6 +823,9 @@ bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
     const char *argv[] = {
         "curl",
         "-fsSL",
+        "--path-as-is",
+        "--proto", "=https",
+        "--proto-redir", "=https",
         "--max-time", "8",
         "--connect-timeout", "5",
         "-H", "Accept: application/json",

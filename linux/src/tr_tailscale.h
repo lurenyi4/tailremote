@@ -53,6 +53,19 @@ int tr_tailscale_query(tr_ts_status_t *out, uint16_t https_port);
 
 int64_t tr_parse_rfc3339_utc(const char *s);
 
+typedef enum {
+    TR_TS_SERVE_ALREADY_CONFIGURED = 0,
+    TR_TS_SERVE_NEEDS_CONFIGURE = 1,
+    TR_TS_SERVE_PUBLIC_FUNNEL = 2,
+    TR_TS_SERVE_CONFLICT = 3,
+} tr_ts_serve_state_t;
+
+/* Inspect `tailscale serve status --json` output for AllowFunnel / port conflicts. */
+tr_ts_serve_state_t tr_tailscale_evaluate_serve_config(const char *json, size_t json_len,
+                                                       const char *authority,
+                                                       uint16_t https_port,
+                                                       uint16_t local_port);
+
 /* Expose http://127.0.0.1:<local_port> on https://<magicdns>:<https_port> via `tailscale serve`. */
 int tr_tailscale_serve_start(uint16_t local_port, uint16_t https_port, char *err_out, size_t err_cap);
 

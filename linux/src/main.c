@@ -46,19 +46,47 @@ static bool dir_has_index(const char *dir) {
 }
 
 static void resolve_default_web_dir(char *out, size_t cap) {
-    const char *candidates[] = {
-        "web",
-        "../web",
+    static const char *const kInstalled[] = {
         "/usr/share/tailremote/web",
         "/usr/local/share/tailremote/web",
     };
-    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        if (dir_has_index(candidates[i])) {
-            snprintf(out, cap, "%s", candidates[i]);
+    for (size_t i = 0; i < sizeof(kInstalled) / sizeof(kInstalled[0]); ++i) {
+        if (dir_has_index(kInstalled[i])) {
+            snprintf(out, cap, "%s", kInstalled[i]);
             return;
         }
     }
-    snprintf(out, cap, "web");
+
+    char exe_path[PATH_MAX];
+    ssize_t exe_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (exe_len > 0) {
+        exe_path[exe_len] = '\0';
+        char *slash = strrchr(exe_path, '/');
+        if (slash) {
+            *slash = '\0';
+            static const char *const kExeRel[] = {
+                "../share/tailremote/web",
+                "../web",
+                "../../web",
+            };
+            for (size_t i = 0; i < sizeof(kExeRel) / sizeof(kExeRel[0]); ++i) {
+                char cand[PATH_MAX];
+                int n = snprintf(cand, sizeof(cand), "%s/%s", exe_path, kExeRel[i]);
+                if (n > 0 && (size_t)n < sizeof(cand) && dir_has_index(cand)) {
+                    snprintf(out, cap, "%s", cand);
+                    return;
+                }
+            }
+        }
+    }
+
+    const char *dev_web = getenv("TAILREMOTE_WEB_DIR");
+    if (dev_web && dev_web[0] && dir_has_index(dev_web)) {
+        snprintf(out, cap, "%s", dev_web);
+        return;
+    }
+
+    snprintf(out, cap, "/usr/share/tailremote/web");
 }
 
 static void print_help(void) {
