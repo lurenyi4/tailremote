@@ -247,7 +247,7 @@ int main() {
             rc = 1; break;
         }
 
-        // 2. Tailscale-authenticated remote request -> 200
+        // 2. Tailscale-authenticated remote request -> 200 (GET ?refresh=1 ignored for remote)
         auto rTailnet = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
                                    {{"X-Forwarded-For", "100.64.0.99"}});
         auto tailnetJson = JsonDoc::parse(rTailnet.body);
@@ -256,22 +256,103 @@ int main() {
             rc = 1;
             break;
         }
+        const int probesBeforeRemoteGet = slow.probes.load();
+        auto rRemoteGetRefresh = rawRequest(mainPort, "GET", "/api/peers?refresh=1", "win.ts.net:7443",
+                                            {{"X-Forwarded-For", "100.64.0.99"}});
+        Sleep(250);
+        if (rRemoteGetRefresh.status != 200 || slow.probes.load() != probesBeforeRemoteGet) {
+            std::fprintf(stderr, "FAIL: remote GET /api/peers?refresh=1 triggered sweep (%d -> %d)\n",
+                         probesBeforeRemoteGet, slow.probes.load());
+            rc = 1;
+            break;
+        }
+        // Remote POST /api/peers requires Origin and triggers refresh when same-origin
+        auto rRemotePostNoOrigin = rawRequest(mainPort, "POST", "/api/peers", "win.ts.net:7443",
+                                              {{"X-Forwarded-For", "100.64.0.99"}});
+        if (rRemotePostNoOrigin.status != 403) {
+            std::fprintf(stderr, "FAIL: remote POST /api/peers without Origin status=%d\n", rRemotePostNoOrigin.status);
+            rc = 1;
+            break;
+        }
+        auto rRemotePostRefresh = rawRequest(mainPort, "POST", "/api/peers", "win.ts.net:7443",
+                                             {{"X-Forwarded-For", "100.64.0.99"},
+                                              {"Origin", "https://win.ts.net:7443"}});
+        for (int i = 0; i < 500 && slow.probes.load() < probesBeforeRemoteGet + probesPerSweep; ++i) Sleep(10);
+        if (rRemotePostRefresh.status != 200 || slow.probes.load() < probesBeforeRemoteGet + probesPerSweep) {
+            std::fprintf(stderr, "FAIL: remote POST /api/peers status=%d probes=%d\n",
+                         rRemotePostRefresh.status, slow.probes.load());
+            rc = 1;
+            break;
+        }
 
-        // 3. Direct Network authenticated request -> 403
-        auto rDirectAuth = rawRequest(directPort, "GET", "/api/peers",
-                                      "127.0.0.1:" + std::to_string(directPort),
-                                      {{"Cookie", "tr_direct=" + state.directCfg.token}});
+        // Cross-site / cross-origin Sec-Fetch-Site rejected on /api/*
+        auto rCrossSite = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                     {{"X-Forwarded-For", "100.64.0.99"},
+                                      {"Sec-Fetch-Site", "cross-site"}});
+        auto rCrossOrigin = rawRequest(mainPort, "GET", "/api/peers", "win.ts.net:7443",
+                                       {{"X-Forwarded-For", "100.64.0.99"},
+                                        {"Sec-Fetch-Site", "cross-origin"}});
+        if (rCrossSite.status != 403 || rCrossOrigin.status != 403) {
+            std::fprintf(stderr, "FAIL: Sec-Fetch-Site checks %d %d\n", rCrossSite.status, rCrossOrigin.status);
+            rc = 1;
+            break;
+        }
+
+        // 3. Direct Mode: anti-DNS-rebinding Host validation, token 302 redirect + opaque 256-bit cookie
+        const std::string directHost = "127.0.0.1:" + std::to_string(directPort);
+        auto rRebind = rawRequest(directPort, "GET", "/", "evil.example:" + std::to_string(directPort));
+        if (rRebind.status != 403) {
+            std::fprintf(stderr, "FAIL: DNS rebinding Host status=%d\n", rRebind.status);
+            rc = 1;
+            break;
+        }
+
+        auto rBoot = rawRequest(directPort, "GET", "/?token=" + state.directCfg.token, directHost);
+        if (rBoot.status != 302 ||
+            rBoot.headers.find("Location: /") == std::string::npos ||
+            rBoot.headers.find("Referrer-Policy: no-referrer") == std::string::npos ||
+            rBoot.headers.find("Cache-Control: no-store") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: direct /?token= redirect status=%d headers=%s\n",
+                         rBoot.status, rBoot.headers.c_str());
+            rc = 1;
+            break;
+        }
+        std::string sessionCookie;
+        if (auto pos = rBoot.headers.find("Set-Cookie: tr_direct="); pos != std::string::npos) {
+            pos += std::strlen("Set-Cookie: tr_direct=");
+            auto semi = rBoot.headers.find(';', pos);
+            if (semi != std::string::npos) sessionCookie = rBoot.headers.substr(pos, semi - pos);
+        }
+        if (sessionCookie.size() != 64 || sessionCookie == state.directCfg.token) {
+            std::fprintf(stderr, "FAIL: expected opaque 64-hex session cookie, got len=%zu\n", sessionCookie.size());
+            rc = 1;
+            break;
+        }
+
+        // Direct Network authenticated request to /api/peers -> 403
+        auto rDirectAuth = rawRequest(directPort, "GET", "/api/peers", directHost,
+                                      {{"Cookie", "tr_direct=" + sessionCookie}});
         if (rDirectAuth.status != 403) {
             std::fprintf(stderr, "FAIL: direct auth /api/peers status=%d\n", rDirectAuth.status);
             rc = 1;
             break;
         }
 
-        // 4. Direct Network unauthenticated request -> 401/403
-        auto rDirectUnauth = rawRequest(directPort, "GET", "/api/peers",
-                                        "127.0.0.1:" + std::to_string(directPort));
+        // Direct Network unauthenticated request -> 401/403
+        auto rDirectUnauth = rawRequest(directPort, "GET", "/api/peers", directHost);
         if (rDirectUnauth.status != 401 && rDirectUnauth.status != 403) {
             std::fprintf(stderr, "FAIL: direct unauth /api/peers status=%d\n", rDirectUnauth.status);
+            rc = 1;
+            break;
+        }
+
+        // Direct Mode Sec-Fetch-Site: cross-site on /api/auth -> 403
+        auto rDirectCrossSite = rawRequest(directPort, "POST", "/api/auth", directHost,
+                                           {{"Origin", "http://" + directHost},
+                                            {"Sec-Fetch-Site", "cross-site"}},
+                                           R"({"token":"A3K9M7"})");
+        if (rDirectCrossSite.status != 403) {
+            std::fprintf(stderr, "FAIL: direct cross-site /api/auth status=%d\n", rDirectCrossSite.status);
             rc = 1;
             break;
         }
@@ -307,6 +388,69 @@ int main() {
             std::fprintf(stderr, "FAIL: remote /api/settings status=%d\n", rRemoteSettings.status);
             rc = 1;
             break;
+        }
+
+        // 7. Exponential backoff (60s -> 120s -> 240s -> ... -> 3600s cap), global cap, & no eviction of locked IPs
+        {
+            AuthFailures af;
+            auto t = std::chrono::steady_clock::now();
+            const std::string attacker = "192.0.2.10";
+            const int expectedBackoff[] = {60, 120, 240, 480, 960, 1920, 3600, 3600};
+            for (int lockoutIdx = 0; lockoutIdx < 8; ++lockoutIdx) {
+                for (int attempt = 0; attempt < 5; ++attempt) {
+                    if (directAuthRateLimitRetryAfterLocked(af, attacker, t) != 0) {
+                        std::fprintf(stderr, "FAIL: unexpected early lockout at round %d attempt %d\n", lockoutIdx, attempt);
+                        rc = 1;
+                        break;
+                    }
+                    directAuthRecordFailureLocked(af, attacker, t);
+                }
+                if (rc != 0) break;
+                const int retry = directAuthRateLimitRetryAfterLocked(af, attacker, t);
+                if (retry != expectedBackoff[lockoutIdx]) {
+                    std::fprintf(stderr, "FAIL: lockout %d retry=%d expected=%d\n",
+                                 lockoutIdx + 1, retry, expectedBackoff[lockoutIdx]);
+                    rc = 1;
+                    break;
+                }
+                t += std::chrono::seconds(expectedBackoff[lockoutIdx] + 1);
+            }
+            if (rc != 0) break;
+
+            // Global lockout across 30 distinct IPs
+            AuthFailures afGlobal;
+            auto tg = std::chrono::steady_clock::now();
+            for (int i = 0; i < 30; ++i) {
+                directAuthRecordFailureLocked(afGlobal, "198.51.100." + std::to_string(i), tg);
+            }
+            if (directAuthRateLimitRetryAfterLocked(afGlobal, "198.51.100.250", tg) < 55) {
+                std::fprintf(stderr, "FAIL: global rate limit did not engage after 30 failures\n");
+                rc = 1;
+                break;
+            }
+
+            // Fill all 256 peer slots with active locked-out IPs -> 257th peer gets 429 and never evicts locked IP #0
+            AuthFailures afFull;
+            auto tf = std::chrono::steady_clock::now();
+            for (int i = 0; i < 256; ++i) {
+                const std::string ip = "10.0." + std::to_string(i / 256) + "." + std::to_string(i % 256);
+                for (int k = 0; k < 5; ++k) {
+                    directAuthRecordFailureLocked(afFull, ip, tf);
+                }
+                // Advance global window only if needed so test isolates map-full behavior from global lockout.
+                afFull.globalFailures.clear();
+                afFull.globalLockedUntil = {};
+                afFull.globalLockouts = 0;
+            }
+            const int fullRetry = directAuthRateLimitRetryAfterLocked(afFull, "10.9.9.9", tf);
+            directAuthRecordFailureLocked(afFull, "10.9.9.9", tf);
+            if (fullRetry <= 0 || directAuthRateLimitRetryAfterLocked(afFull, "10.0.0.0", tf) <= 0 ||
+                afFull.byPeer.size() != 256) {
+                std::fprintf(stderr, "FAIL: locked IP evicted or 257th peer not rate-limited (retry=%d size=%zu)\n",
+                             fullRetry, afFull.byPeer.size());
+                rc = 1;
+                break;
+            }
         }
     } while (false);
 

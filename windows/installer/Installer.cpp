@@ -621,7 +621,7 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 auto app = tv::fs::join(gInstallDir, L"TailRemote.exe");
                 if (tv::fs::exists(app)) {
                     gAutoRelaunched = true;
-                    ShellExecuteW(nullptr, L"open", app.c_str(), L"--tray", gInstallDir.c_str(), SW_SHOWNORMAL);
+                    tv::updater::launchProcessUnelevated(app, L"--tray", gInstallDir);
                 }
             }
         } else if (err && *err == L"CANCELLED") {
@@ -655,7 +655,7 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
             return 0;
         }
         if (id == IdPrivacy) {
-            ShellExecuteW(w, L"open", L"https://tailremote.com/privacy", nullptr, nullptr, SW_SHOWNORMAL);
+            tv::updater::openUrlUnelevated(L"https://tailremote.com/privacy", w);
             return 0;
         }
         if (id == IdAction) {
@@ -663,7 +663,7 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
                 if (gMode == Mode::Install) {
                     auto app = tv::fs::join(gInstallDir, L"TailRemote.exe");
                     if (tv::fs::exists(app))
-                        ShellExecuteW(nullptr, L"open", app.c_str(), nullptr, gInstallDir.c_str(), SW_SHOWNORMAL);
+                        tv::updater::launchProcessUnelevated(app, L"", gInstallDir);
                 }
                 DestroyWindow(w);
             } else if (gState == State::Error) {

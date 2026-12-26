@@ -22,11 +22,33 @@ using Req = http::Request;
 using Res = http::Response;
 struct Active { std::string owner, clientId; std::vector<std::string> hostIPs; bool direct = false; std::shared_ptr<Session> session; };
 using SessionMap = tv::FlatMap<std::string, Active>;
+struct AuthPeerState {
+    std::vector<std::chrono::steady_clock::time_point> failures;
+    int lockouts = 0;
+    std::chrono::steady_clock::time_point lockedUntil{};
+    std::chrono::steady_clock::time_point lastSeen{};
+};
 struct AuthFailures {
-    tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>> byPeer;
+    tv::FlatMap<std::string, AuthPeerState> byPeer;
+    std::vector<std::chrono::steady_clock::time_point> globalFailures;
+    int globalLockouts = 0;
+    std::chrono::steady_clock::time_point globalLockedUntil{};
     void clear() {
         byPeer.clear();
+        globalFailures.clear();
+        globalLockouts = 0;
+        globalLockedUntil = {};
     }
+};
+struct DirectSessionStore {
+    static constexpr size_t kMaxSessions = 64;
+    struct Entry {
+        std::string token;
+        std::chrono::steady_clock::time_point createdAt;
+        std::chrono::steady_clock::time_point lastUsedAt;
+    };
+    std::vector<Entry> sessions;
+    void clear() { sessions.clear(); }
 };
 struct HostState {
     bool test = false;
@@ -46,6 +68,7 @@ struct HostState {
     uint64_t lastSessionErrorAtMs = 0;
     std::string lastVddInstallError;
     AuthFailures authFailures;
+    DirectSessionStore directSessions;
     Rtc rtc;
     Transfer transfer;
     updater::RemoteManager updaterMgr;
@@ -92,7 +115,13 @@ void writeUpdateStatus(MutJsonVal out, const updater::RemoteSnapshot& s);
 JsonDoc parseBody(const std::string& text);
 std::string peerIP(const Req& req);
 std::string directPeerIP(const Req& req);
-bool isDirectCookieValid(const Req& req, const std::string& token);
+bool isDirectSessionCookieValidLocked(const Req& req, HostState& state);
+int directAuthRateLimitRetryAfterLocked(AuthFailures& authFailures,
+                                        const std::string& peer,
+                                        std::chrono::steady_clock::time_point now);
+void directAuthRecordFailureLocked(AuthFailures& authFailures,
+                                   const std::string& peer,
+                                   std::chrono::steady_clock::time_point now);
 void registerTailnetAuth(http::Server& server, HostState& state);
 void registerDirectAuth(http::Server& srv, HostState& state);
 void expireAuthFailures(HostState& state);

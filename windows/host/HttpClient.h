@@ -91,6 +91,8 @@ ClientResponse requestDirect(const wchar_t* host,
                        int recvTimeoutMs = 4000,
                        const wchar_t* userAgent = L"TailRemote");
 
+using UrlValidator = std::function<bool(const std::wstring& url)>;
+
 bool getString(const std::wstring& url,
                std::string& body,
                std::string& error,
@@ -98,7 +100,8 @@ bool getString(const std::wstring& url,
                const wchar_t* extraHeaders = L"Accept: application/json\r\nCache-Control: no-cache\r\n",
                size_t maxBytes = 2 * 1024 * 1024,
                int connectTimeoutMs = 10000,
-               int recvTimeoutMs = 15000);
+               int recvTimeoutMs = 15000,
+               const UrlValidator& urlValidator = nullptr);
 
 bool downloadFile(const std::wstring& url,
                   const std::wstring& dest,
@@ -107,6 +110,7 @@ bool downloadFile(const std::wstring& url,
                   uint64_t maxBytes = 256ULL * 1024ULL * 1024ULL,
                   int connectTimeoutMs = 10000,
                   int recvTimeoutMs = 30000,
-                  const std::function<void(uint64_t downloaded, uint64_t total)>& onProgress = nullptr);
+                  const std::function<void(uint64_t downloaded, uint64_t total)>& onProgress = nullptr,
+                  const UrlValidator& urlValidator = nullptr);
 
 } // namespace tv::http

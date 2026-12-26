@@ -7,7 +7,9 @@
 #include <sddl.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include <string_view>
@@ -180,7 +182,7 @@ inline std::wstring activeInteractiveUserSidString() {
 inline std::wstring buildVddConfigDirSddl(const std::wstring& authorizedUserSid) {
     std::wstring sddl = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;LS)(A;OICI;0x1200a9;;;BU)";
     if (isValidUserAccountSid(authorizedUserSid)) {
-        sddl += L"(A;OICI;0x1301bf;;;";
+        sddl += L"(A;OICI;0x1200a9;;;";
         sddl += authorizedUserSid;
         sddl += L")";
     }
@@ -255,6 +257,53 @@ inline std::wstring createProtectedStagingDir(const std::wstring& prefix,
     return created;
 }
 
+inline std::wstring finalPathOfHandle(HANDLE h) {
+    if (!h || h == INVALID_HANDLE_VALUE) return {};
+    wchar_t stackBuf[MAX_PATH + 16]{};
+    DWORD n = GetFinalPathNameByHandleW(h, stackBuf, ARRAYSIZE(stackBuf), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    std::wstring result;
+    if (n > 0 && n < ARRAYSIZE(stackBuf)) {
+        result.assign(stackBuf, n);
+    } else if (n >= ARRAYSIZE(stackBuf)) {
+        result.resize(n + 1);
+        DWORD n2 = GetFinalPathNameByHandleW(h, result.data(), static_cast<DWORD>(result.size()),
+                                             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n2 > 0 && n2 < result.size()) result.resize(n2);
+        else result.clear();
+    }
+    if (result.empty()) return {};
+    return stripTrailingSeparators(normalize(stripExtendedPathPrefix(result)));
+}
+
+inline std::wstring longNormalizedPath(const std::wstring& path) {
+    const std::wstring norm = stripTrailingSeparators(normalize(stripExtendedPathPrefix(path)));
+    if (norm.empty()) return {};
+    wchar_t buf[MAX_PATH + 16]{};
+    DWORD n = GetLongPathNameW(norm.c_str(), buf, ARRAYSIZE(buf));
+    if (n > 0 && n < ARRAYSIZE(buf)) {
+        return stripTrailingSeparators(normalize(std::wstring_view(buf, n)));
+    }
+    if (n >= ARRAYSIZE(buf)) {
+        std::wstring big(n + 1, L'\0');
+        DWORD n2 = GetLongPathNameW(norm.c_str(), big.data(), static_cast<DWORD>(big.size()));
+        if (n2 > 0 && n2 < big.size()) {
+            big.resize(n2);
+            return stripTrailingSeparators(normalize(big));
+        }
+    }
+    return norm;
+}
+
+inline bool handleMatchesExpectedPath(HANDLE h, const std::wstring& expectedPath, std::wstring* verifiedOut = nullptr) {
+    const std::wstring actual = finalPathOfHandle(h);
+    const std::wstring expected = longNormalizedPath(expectedPath);
+    if (actual.empty() || expected.empty() || _wcsicmp(actual.c_str(), expected.c_str()) != 0) {
+        return false;
+    }
+    if (verifiedOut) *verifiedOut = actual;
+    return true;
+}
+
 inline bool ensureProtectedDirectory(const std::wstring& dirPath,
                                      const wchar_t* sddl,
                                      DWORD* winErrOut = nullptr) {
@@ -278,20 +327,24 @@ inline bool ensureProtectedDirectory(const std::wstring& dirPath,
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
 
-    if (CreateDirectoryW(dirPath.c_str(), &sa)) {
-        LocalFree(sd);
-        return !isReparsePoint(dirPath);
-    }
-
-    DWORD err = GetLastError();
-    if (err != ERROR_ALREADY_EXISTS) {
+    const bool created = CreateDirectoryW(dirPath.c_str(), &sa) != FALSE;
+    DWORD err = created ? ERROR_SUCCESS : GetLastError();
+    if (!created && err != ERROR_ALREADY_EXISTS) {
         LocalFree(sd);
         if (winErrOut) *winErrOut = err;
         return false;
     }
 
-    HANDLE dirHandle = CreateFileW(dirPath.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+    PSID ownerSid = nullptr;
+    BOOL ownerDefaulted = FALSE;
+    const bool hasOwner =
+        GetSecurityDescriptorOwner(sd, &ownerSid, &ownerDefaulted) && ownerSid != nullptr;
+    const DWORD desiredAccess = READ_CONTROL | WRITE_DAC | (hasOwner ? WRITE_OWNER : 0u);
+
+    // Pin the directory without FILE_SHARE_DELETE so no concurrent caller can rename/swap it
+    // while we verify its identity and apply owner + protected DACL on the open handle.
+    HANDLE dirHandle = CreateFileW(dirPath.c_str(), desiredAccess,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (dirHandle == INVALID_HANDLE_VALUE) {
         err = GetLastError();
@@ -303,28 +356,31 @@ inline bool ensureProtectedDirectory(const std::wstring& dirPath,
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(dirHandle, &info) ||
         (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !handleMatchesExpectedPath(dirHandle, dirPath)) {
         CloseHandle(dirHandle);
         LocalFree(sd);
         if (winErrOut) *winErrOut = ERROR_ACCESS_DENIED;
         return false;
     }
 
-    PSID ownerSid = nullptr;
-    BOOL ownerDefaulted = FALSE;
     PACL dacl = nullptr;
     BOOL present = FALSE;
     BOOL defaulted = FALSE;
     bool ok = false;
     if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl) {
         SECURITY_INFORMATION secInfo = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        if (GetSecurityDescriptorOwner(sd, &ownerSid, &ownerDefaulted) && ownerSid != nullptr) {
+        if (hasOwner) {
             secInfo |= OWNER_SECURITY_INFORMATION;
         }
-        err = SetSecurityInfo(dirHandle, SE_FILE_OBJECT, secInfo, ownerSid, nullptr, dacl, nullptr);
+        err = SetSecurityInfo(dirHandle, SE_FILE_OBJECT, secInfo, hasOwner ? ownerSid : nullptr, nullptr, dacl, nullptr);
         ok = (err == ERROR_SUCCESS);
     } else {
         err = GetLastError();
+    }
+    if (ok && (!handleMatchesExpectedPath(dirHandle, dirPath) || isPathOrAncestorReparsePoint(dirPath))) {
+        ok = false;
+        err = ERROR_ACCESS_DENIED;
     }
     CloseHandle(dirHandle);
     LocalFree(sd);
@@ -376,24 +432,105 @@ inline bool copyFileNoReparse(const std::wstring& src, const std::wstring& dst) 
     return ok;
 }
 
-inline bool writeFileAtomicExclusive(const std::wstring& targetPath,
-                                     const std::wstring& tempPrefix,
-                                     const void* data,
-                                     size_t size) {
-    const std::wstring dir = parentPath(targetPath);
-    if (dir.empty() || isPathOrAncestorReparsePoint(dir)) return false;
-    if (exists(targetPath) && isReparsePoint(targetPath)) return false;
+inline bool renameFileByHandle(HANDLE fileHandle, const std::wstring& destPath) {
+    if (!fileHandle || fileHandle == INVALID_HANDLE_VALUE || destPath.empty()) return false;
+    std::wstring wireDest = destPath;
+    if (wireDest.size() >= MAX_PATH - 12 && wireDest.size() >= 3 &&
+        isDriveLetter(wireDest[0]) && wireDest[1] == L':' && wireDest[2] == L'\\') {
+        wireDest = L"\\\\?\\" + wireDest;
+    }
+    const size_t nameBytes = wireDest.size() * sizeof(wchar_t);
+    const size_t bufSize = std::max<size_t>(
+        sizeof(FILE_RENAME_INFO),
+        offsetof(FILE_RENAME_INFO, FileName) + nameBytes + sizeof(wchar_t));
+    std::vector<BYTE> buf(bufSize, 0);
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    info->ReplaceIfExists = TRUE;
+    info->RootDirectory = nullptr;
+    info->FileNameLength = static_cast<DWORD>(nameBytes);
+    std::memcpy(info->FileName, wireDest.c_str(), nameBytes + sizeof(wchar_t));
+    return SetFileInformationByHandle(fileHandle, FileRenameInfo, info, static_cast<DWORD>(buf.size())) != FALSE;
+}
 
-    std::wstring tmpPath;
+inline bool writeFileAtomicExclusiveWithSecurity(const std::wstring& targetPath,
+                                                 const std::wstring& tempPrefix,
+                                                 const void* data,
+                                                 size_t size,
+                                                 const wchar_t* fileSddl,
+                                                 bool setOwnerAdmin = false) {
+    const std::wstring dir = parentPath(targetPath);
+    const std::wstring leaf = filename(targetPath);
+    if (dir.empty() || leaf.empty() || leaf == L"." || leaf == L".." ||
+        leaf.find_first_of(L"\\/") != std::wstring::npos ||
+        isPathOrAncestorReparsePoint(dir)) {
+        return false;
+    }
+
+    // Pin parent directory handle without FILE_SHARE_DELETE to prevent concurrent parent swaps.
+    HANDLE dirHandle = CreateFileW(dir.c_str(), FILE_ADD_FILE | READ_CONTROL,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (dirHandle == INVALID_HANDLE_VALUE) return false;
+    struct DirGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } dirGuard{dirHandle};
+
+    BY_HANDLE_FILE_INFORMATION dirInfo{};
+    std::wstring verifiedDir;
+    if (!GetFileInformationByHandle(dirHandle, &dirInfo) ||
+        (dirInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (dirInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !handleMatchesExpectedPath(dirHandle, dir, &verifiedDir)) {
+        return false;
+    }
+
+    const std::wstring verifiedTarget = join(verifiedDir, leaf);
+    const DWORD existingAttr = GetFileAttributesW(verifiedTarget.c_str());
+    if (existingAttr != INVALID_FILE_ATTRIBUTES &&
+        (existingAttr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+        return false;
+    }
+
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    struct SdGuard {
+        PSECURITY_DESCRIPTOR p = nullptr;
+        ~SdGuard() { if (p) LocalFree(p); }
+    } sdGuard{nullptr};
+    if (fileSddl && *fileSddl) {
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(fileSddl, SDDL_REVISION_1, &sd, nullptr) || !sd) {
+            return false;
+        }
+        sdGuard.p = sd;
+    }
+
+    const DWORD desiredAccess = GENERIC_WRITE | DELETE |
+        (sd ? (READ_CONTROL | WRITE_DAC | (setOwnerAdmin ? WRITE_OWNER : 0u)) : 0u);
     HANDLE f = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < 16; ++attempt) {
-        tmpPath = join(dir, tempPrefix + L"-" + randomHexNonce(8) + L".tmp");
-        f = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        const std::wstring tmpPath = join(verifiedDir, tempPrefix + L"-" + randomHexNonce(8) + L".tmp");
+        f = CreateFileW(tmpPath.c_str(), desiredAccess, 0, nullptr, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (f != INVALID_HANDLE_VALUE) break;
         if (GetLastError() != ERROR_FILE_EXISTS) return false;
     }
     if (f == INVALID_HANDLE_VALUE) return false;
+
+    auto disposeAndClose = [&]() {
+        FILE_DISPOSITION_INFO disp{TRUE};
+        SetFileInformationByHandle(f, FileDispositionInfo, &disp, sizeof(disp));
+        CloseHandle(f);
+    };
+
+    BY_HANDLE_FILE_INFORMATION fileInfo{};
+    const std::wstring tmpFinal = finalPathOfHandle(f);
+    if (!GetFileInformationByHandle(f, &fileInfo) ||
+        (fileInfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        tmpFinal.empty() ||
+        _wcsicmp(parentPath(tmpFinal).c_str(), verifiedDir.c_str()) != 0) {
+        disposeAndClose();
+        return false;
+    }
 
     const auto* bytes = static_cast<const char*>(data);
     size_t done = 0;
@@ -407,20 +544,64 @@ inline bool writeFileAtomicExclusive(const std::wstring& targetPath,
         }
         done += written;
     }
+    if (ok) {
+        ok = (FlushFileBuffers(f) != FALSE);
+    }
+
+    if (ok && sd) {
+        PACL dacl = nullptr;
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PSID ownerSid = nullptr;
+        BOOL ownerDefaulted = FALSE;
+        if (GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) && present && dacl) {
+            SECURITY_INFORMATION secInfo = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            PSID allocatedAdminSid = nullptr;
+            if (setOwnerAdmin) {
+                if (GetSecurityDescriptorOwner(sd, &ownerSid, &ownerDefaulted) && ownerSid != nullptr) {
+                    secInfo |= OWNER_SECURITY_INFORMATION;
+                } else {
+                    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+                    if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS,
+                                                 0, 0, 0, 0, 0, 0, &allocatedAdminSid)) {
+                        ownerSid = allocatedAdminSid;
+                        secInfo |= OWNER_SECURITY_INFORMATION;
+                    } else {
+                        ok = false;
+                    }
+                }
+            }
+            if (ok) {
+                ok = (SetSecurityInfo(f, SE_FILE_OBJECT, secInfo, ownerSid, nullptr, dacl, nullptr) == ERROR_SUCCESS);
+            }
+            if (allocatedAdminSid) FreeSid(allocatedAdminSid);
+        } else {
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        const DWORD recheckAttr = GetFileAttributesW(verifiedTarget.c_str());
+        if ((recheckAttr != INVALID_FILE_ATTRIBUTES &&
+             (recheckAttr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) ||
+            !handleMatchesExpectedPath(dirHandle, dir)) {
+            ok = false;
+        }
+    }
+
+    if (!ok || !renameFileByHandle(f, verifiedTarget)) {
+        disposeAndClose();
+        return false;
+    }
     CloseHandle(f);
-    if (!ok) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    if (exists(targetPath) && isReparsePoint(targetPath)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
-    if (!MoveFileExW(tmpPath.c_str(), targetPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
-        return false;
-    }
     return true;
+}
+
+inline bool writeFileAtomicExclusive(const std::wstring& targetPath,
+                                     const std::wstring& tempPrefix,
+                                     const void* data,
+                                     size_t size) {
+    return writeFileAtomicExclusiveWithSecurity(targetPath, tempPrefix, data, size, nullptr, false);
 }
 
 inline constexpr const wchar_t* kProtectedInstallDirSddl =

@@ -1,8 +1,12 @@
 #include "Firewall.h"
 #include "ProtectedFs.h"
+#include "SettingsStore.h"
 #include "VirtualDisplay.h"
 #include "updater/Updater.h"
 #include "../installer/InstallerInternal.h"
+#include <objbase.h>
+#include <oleauto.h>
+#include <netfw.h>
 #include <winioctl.h>
 #include <cstdio>
 #include <cstring>
@@ -228,25 +232,45 @@ int testServiceDirectoryTrust() {
 } // namespace
 
 int main() {
-    // 1. Updater publisher allowlist pinning
+    // 1. Updater publisher allowlist pinning, version validation, and URL allowlist
     {
         const updater::SignerIdentity evSelf{L"Red Dawn Digital LLC", L"Red Dawn Digital LLC", L"Red Dawn Digital LLC"};
-        const updater::SignerIdentity signPath{L"SignPath Foundation", L"SignPath Foundation", L"SignPath Foundation"};
+        const updater::SignerIdentity signPathTailRemote{L"SignPath Foundation", L"TailRemote", L"TailRemote"};
+        const updater::SignerIdentity signPathDev{L"SignPath Foundation", L"Open Source Developer, Lewis Orton", L"Open Source Developer, Lewis Orton"};
+        const updater::SignerIdentity signPathGeneric{L"SignPath Foundation", L"SignPath Foundation", L"SignPath Foundation"};
+        const updater::SignerIdentity signPathOtherProject{L"SignPath Foundation", L"Unrelated OSS App", L"Unrelated OSS App"};
         const updater::SignerIdentity customSelf{L"Custom Dev Org", L"Custom Dev CN", L"Custom Dev CN"};
         const updater::SignerIdentity attacker{L"Other Corp", L"Other Corp", L"Other Corp"};
         const updater::SignerIdentity emptyId{};
 
         CHECK(updater::isTrustedUpdatePublisher(evSelf, evSelf));
-        CHECK(updater::isTrustedUpdatePublisher(signPath, evSelf));
-        CHECK(updater::isTrustedUpdatePublisher(evSelf, signPath));
+        CHECK(updater::isTrustedUpdatePublisher(signPathTailRemote, evSelf));
+        CHECK(updater::isTrustedUpdatePublisher(signPathDev, evSelf));
+        CHECK(updater::isTrustedUpdatePublisher(evSelf, signPathTailRemote));
+        CHECK(!updater::isTrustedUpdatePublisher(signPathGeneric, evSelf));
+        CHECK(!updater::isTrustedUpdatePublisher(signPathOtherProject, evSelf));
+        CHECK(!updater::isTrustedUpdatePublisher(signPathGeneric, signPathGeneric));
         CHECK(updater::isTrustedUpdatePublisher(customSelf, customSelf));
-        CHECK(updater::isTrustedUpdatePublisher(updater::SignerIdentity{L"Custom Dev Org", L"New CN", L"New CN"}, customSelf));
-        CHECK(updater::isTrustedUpdatePublisher(updater::SignerIdentity{L"Other Org", L"Custom Dev CN", L"Custom Dev CN"}, customSelf));
+        CHECK(!updater::isTrustedUpdatePublisher(updater::SignerIdentity{L"Custom Dev Org", L"New CN", L"New CN"}, customSelf));
+        CHECK(!updater::isTrustedUpdatePublisher(updater::SignerIdentity{L"Other Org", L"Custom Dev CN", L"Custom Dev CN"}, customSelf));
         CHECK(!updater::isTrustedUpdatePublisher(attacker, evSelf));
-        CHECK(!updater::isTrustedUpdatePublisher(attacker, signPath));
+        CHECK(!updater::isTrustedUpdatePublisher(attacker, signPathTailRemote));
         CHECK(!updater::isTrustedUpdatePublisher(attacker, customSelf));
         CHECK(!updater::isTrustedUpdatePublisher(emptyId, evSelf));
         CHECK(!updater::isTrustedUpdatePublisher(emptyId, emptyId));
+
+        CHECK(updater::isValidUpdateVersion("1.2.3"));
+        CHECK(updater::isValidUpdateVersion("2.0.1-beta.1"));
+        CHECK(!updater::isValidUpdateVersion("1.2.3/../../evil"));
+        CHECK(!updater::isValidUpdateVersion("1.2.3\\..\\evil"));
+        CHECK(!updater::isValidUpdateVersion("1.2.3+meta"));
+        CHECK(!updater::isValidUpdateVersion(""));
+
+        CHECK(updater::isApprovedUpdateUrl("https://github.com/lurenyi4/tailremote/releases/download/v1.2.3/setup.exe"));
+        CHECK(updater::isApprovedUpdateUrl("https://dl.tailremote.com/releases/setup.exe"));
+        CHECK(updater::isApprovedUpdateUrl("https://updates.tailremote.com/latest.json"));
+        CHECK(!updater::isApprovedUpdateUrl("http://dl.tailremote.com/releases/setup.exe"));
+        CHECK(!updater::isApprovedUpdateUrl("https://evil.example/setup.exe"));
 
         CHECK(updater::isExecutablePayloadPath(L"C:\\stage\\TailRemote.exe"));
         CHECK(updater::isExecutablePayloadPath(L"C:\\stage\\TAILREMOTE.COM"));
@@ -308,7 +332,7 @@ int main() {
         CHECK(mergedMixed.urls[0] == "https://dl.tailremote.com/drivers/vdd/26.12.3/mirror.zip");
     }
 
-    // 3. Firewall scope helpers
+    // 3. Firewall scope helpers (including Private/Domain-only Direct TCP profile policy)
     {
         CHECK(isOwnedFirewallRuleName(L"TailRemote"));
         CHECK(isOwnedFirewallRuleName(L"TailRemote (UDP)"));
@@ -327,9 +351,17 @@ int main() {
         CHECK(firewallLocalPortsMatch(L"*", L"*"));
         CHECK(firewallLocalPortsMatch(L"", L"*"));
         CHECK(!firewallLocalPortsMatch(L"7444", L"*"));
+
+        const long tcpProfiles = directTcpFirewallProfiles();
+        CHECK((tcpProfiles & NET_FW_PROFILE2_PRIVATE) != 0);
+        CHECK((tcpProfiles & NET_FW_PROFILE2_DOMAIN) != 0);
+        CHECK((tcpProfiles & NET_FW_PROFILE2_PUBLIC) == 0);
+        CHECK(firewallProfilesMatch(NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN, tcpProfiles));
+        CHECK(!firewallProfilesMatch(NET_FW_PROFILE2_ALL, tcpProfiles));
+        CHECK(!firewallProfilesMatch(NET_FW_PROFILE2_PUBLIC | NET_FW_PROFILE2_PRIVATE, tcpProfiles));
     }
 
-    // 4. Protected staging SDDL & atomic file helpers
+    // 4. Protected staging SDDL, service-mode read-only user ACLs, & atomic file helpers
     {
         const std::wstring adminSddl = fs::buildProtectedStagingSddl(true, L"");
         CHECK(adminSddl.find(L"D:P") == 0);
@@ -352,14 +384,30 @@ int main() {
         CHECK(!fs::isValidUserAccountSid(L"S-1-5-18"));
         CHECK(!fs::isValidUserAccountSid(L"S-1-5-21-1234)(A;;FA;;;WD"));
 
+        // VDD config directory must never grant DELETE/Modify (0x1301bf) to standard users.
         const std::wstring vddSddl = fs::buildVddConfigDirSddl(L"S-1-5-21-1-2-3-1001");
         CHECK(vddSddl.find(L"O:BAD:P") == 0);
         CHECK(vddSddl.find(L"(A;OICI;FA;;;SY)") != std::wstring::npos);
         CHECK(vddSddl.find(L"(A;OICI;FA;;;BA)") != std::wstring::npos);
         CHECK(vddSddl.find(L"(A;OICI;0x1200a9;;;BU)") != std::wstring::npos);
-        CHECK(vddSddl.find(L"(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1001)") != std::wstring::npos);
-        CHECK(vddSddl.find(L"(A;OICI;0x1301bf;;;BU)") == std::wstring::npos);
+        CHECK(vddSddl.find(L"(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1001)") != std::wstring::npos);
+        CHECK(vddSddl.find(L"0x1301bf") == std::wstring::npos);
         CHECK(fs::buildVddConfigDirSddl(L"S-1-5-32-545").find(L"0x1301bf") == std::wstring::npos);
+
+        // SettingsStore service-mode SDDL grants only read-only 0x1200a9 (no DELETE/Modify) to console user.
+        const std::wstring svcDirSddl = settings::buildPrivateSddl(true, L"S-1-5-21-1-2-3-1001", true);
+        CHECK(svcDirSddl.find(L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)") == 0);
+        CHECK(svcDirSddl.find(L"(A;OICI;0x1200a9;;;S-1-5-21-1-2-3-1001)") != std::wstring::npos);
+        CHECK(svcDirSddl.find(L"0x1301bf") == std::wstring::npos);
+
+        const std::wstring svcFileSddl = settings::buildPrivateSddl(false, L"S-1-5-21-1-2-3-1001", true);
+        CHECK(svcFileSddl.find(L"D:P(A;;FA;;;SY)(A;;FA;;;BA)") == 0);
+        CHECK(svcFileSddl.find(L"(A;;0x1200a9;;;S-1-5-21-1-2-3-1001)") != std::wstring::npos);
+        CHECK(svcFileSddl.find(L"0x1301bf") == std::wstring::npos);
+
+        const std::wstring userDirSddl = settings::buildPrivateSddl(true, L"S-1-5-21-1-2-3-1001", false);
+        CHECK(userDirSddl.find(L"(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-1001)") != std::wstring::npos);
+        CHECK(settings::buildPrivateSddl(true, L"S-1-5-32-545", true).find(L"S-1-5-32-545") == std::wstring::npos);
 
         const std::wstring stage = fs::createProtectedStagingDir(L"TailRemoteTest", false);
         CHECK(!stage.empty());
@@ -369,6 +417,11 @@ int main() {
         const std::wstring target = fs::join(stage, L"vdd_settings.xml");
         const std::string payload = "<vdd_settings/>";
         CHECK(fs::writeFileAtomicExclusive(target, L"vdd_settings", payload.data(), payload.size()));
+        CHECK(fs::isRegularFile(target));
+
+        // Atomic replacement of an existing file via handle-based FileRenameInfo must succeed.
+        const std::string payload2 = "<vdd_settings><updated/></vdd_settings>";
+        CHECK(fs::writeFileAtomicExclusive(target, L"vdd_settings", payload2.data(), payload2.size()));
         CHECK(fs::isRegularFile(target));
 
         const std::wstring copied = fs::join(stage, L"copied.xml");

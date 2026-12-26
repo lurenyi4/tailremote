@@ -9,7 +9,9 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <mutex>
 
 namespace tv {
 namespace {
@@ -153,11 +155,11 @@ bool constantTimeEqual(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
-DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled) {
+DirectConfig parseDirectConfig(JsonVal root, bool /*tailscaleInstalled*/) {
     DirectConfig cfg;
     auto sub = root["directNetwork"];
     if (!sub.isObject() || !sub["enabled"].isBool()) {
-        cfg.enabled = !tailscaleInstalled;
+        cfg.enabled = false;
         return cfg;
     }
     cfg.enabled = sub.boolean("enabled", false);
@@ -338,6 +340,145 @@ std::string resolveDirectHostIP(const std::string& hostHeader,
 std::string resolveDirectHostIP(const std::string& hostHeader, const std::string& clientIP) {
     auto lists = enumerateDirectInterfaces(true);
     return resolveDirectHostIP(hostHeader, clientIP, lists.active, lists.linkLocal);
+}
+
+namespace {
+
+bool parseHostAndPort(std::string_view hostHeader, std::string& hostOut, uint16_t& portOut) {
+    hostOut.clear();
+    portOut = 0;
+    if (hostHeader.empty()) return false;
+    for (unsigned char c : hostHeader) {
+        if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#') {
+            return false;
+        }
+    }
+    std::string_view rawHost;
+    std::string_view portPart;
+    bool hasPort = false;
+    if (hostHeader.front() == '[') {
+        const size_t close = hostHeader.find(']');
+        if (close == std::string_view::npos || close <= 1) return false;
+        rawHost = hostHeader.substr(1, close - 1);
+        const std::string_view rest = hostHeader.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':') return false;
+            portPart = rest.substr(1);
+            hasPort = true;
+        }
+    } else {
+        const size_t firstColon = hostHeader.find(':');
+        const size_t lastColon = hostHeader.rfind(':');
+        if (firstColon != lastColon) return false;
+        if (firstColon == std::string_view::npos) {
+            rawHost = hostHeader;
+        } else {
+            rawHost = hostHeader.substr(0, firstColon);
+            portPart = hostHeader.substr(firstColon + 1);
+            hasPort = true;
+        }
+    }
+    if (rawHost.empty()) return false;
+    if (!hasPort) {
+        portOut = 80;
+    } else {
+        if (portPart.empty() || portPart.size() > 5 || portPart.front() == '0') return false;
+        unsigned long parsed = 0;
+        for (char c : portPart) {
+            if (c < '0' || c > '9') return false;
+            parsed = parsed * 10u + static_cast<unsigned long>(c - '0');
+        }
+        if (parsed == 0 || parsed > 65535u) return false;
+        portOut = static_cast<uint16_t>(parsed);
+    }
+    hostOut = toLower(std::string(rawHost));
+    if (hostOut.size() > 1 && hostOut.back() == '.') {
+        hostOut.pop_back();
+    }
+    if (hostOut.empty() || hostOut.back() == '.') return false;
+    return true;
+}
+
+bool isValidSingleLabelMdnsHost(std::string_view host) {
+    if (!host.ends_with(".local") || host.size() <= 6) return false;
+    const std::string_view label = host.substr(0, host.size() - 6);
+    if (label.empty() || label.size() > 63) return false;
+    if (label.front() == '-' || label.back() == '-') return false;
+    for (unsigned char c : label) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool isAllowedDirectHostHeader(std::string_view hostHeader,
+                               uint16_t boundPort,
+                               const std::vector<DirectInterface>& active,
+                               const std::vector<DirectInterface>& linkLocal) {
+    if (boundPort == 0) return false;
+    std::string host;
+    uint16_t parsedPort = 0;
+    if (!parseHostAndPort(hostHeader, host, parsedPort) || parsedPort != boundPort) {
+        return false;
+    }
+    if (host == "127.0.0.1" || host == "::1" || host == "localhost") {
+        return true;
+    }
+    const std::string normalized = normalizeMappedIPv4(host);
+    if (normalized == "127.0.0.1") {
+        return true;
+    }
+    if (isValidSingleLabelMdnsHost(host)) {
+        return true;
+    }
+    for (const auto& iface : active) {
+        if (iface.address == normalized) return true;
+    }
+    for (const auto& iface : linkLocal) {
+        if (iface.address == normalized) return true;
+    }
+    return false;
+}
+
+bool isAllowedDirectHostHeader(std::string_view hostHeader, uint16_t boundPort) {
+    static const std::vector<DirectInterface> kEmpty;
+    if (isAllowedDirectHostHeader(hostHeader, boundPort, kEmpty, kEmpty)) {
+        return true;
+    }
+    std::string host;
+    uint16_t parsedPort = 0;
+    if (!parseHostAndPort(hostHeader, host, parsedPort) || parsedPort != boundPort) {
+        return false;
+    }
+    const std::string normalized = normalizeMappedIPv4(host);
+    std::array<int, 4> parts{};
+    if (!parseIPv4(normalized, parts)) {
+        return false;
+    }
+    using Clock = std::chrono::steady_clock;
+    static std::mutex cacheMu;
+    static DirectInterfaceLists cachedLists;
+    static Clock::time_point lastRefresh{};
+    static bool hasCache = false;
+    const auto now = Clock::now();
+    std::lock_guard lock(cacheMu);
+    if (!hasCache || (now - lastRefresh) >= std::chrono::seconds(2)) {
+        cachedLists = enumerateDirectInterfaces(true);
+        lastRefresh = now;
+        hasCache = true;
+    }
+    if (isAllowedDirectHostHeader(hostHeader, boundPort, cachedLists.active, cachedLists.linkLocal)) {
+        return true;
+    }
+    // Refresh once on cache miss if >= 500ms since last scan (handles newly bound NICs).
+    if ((now - lastRefresh) >= std::chrono::milliseconds(500)) {
+        cachedLists = enumerateDirectInterfaces(true);
+        lastRefresh = now;
+        return isAllowedDirectHostHeader(hostHeader, boundPort, cachedLists.active, cachedLists.linkLocal);
+    }
+    return false;
 }
 
 std::string directBaseURL(const std::string& ip, uint16_t port) {

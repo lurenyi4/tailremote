@@ -29,5 +29,6 @@ std::string readLocalKey(const std::wstring& pathOverride = {});
 void removeLocalKey(std::string_view expectedKey = {}, const std::wstring& pathOverride = {});
 bool refreshLocalKeyAcl(const std::wstring& pathOverride = {}, bool onlyIfUserChanged = false);
 bool verifyLocalKeyAcl(const std::wstring& path, bool checkRead = true);
+std::wstring buildPrivateSddl(bool isDirectory, std::wstring_view userSid, bool serviceMode);
 
 } // namespace tv::settings

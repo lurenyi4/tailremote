@@ -179,7 +179,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             std::lock_guard lock(mutex);
             if (survivingSessions() >= 8) return replyError(res, "Host session limit reached", 429);
             if (isDirect) {
-                if (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token)) {
+                if (!directCfg.enabled || !isDirectSessionCookieValidLocked(r, state)) {
                     return replyError(res, "Authentication required.", 401);
                 }
                 auto directIp = resolveDirectHostIP(r.get_header_value("Host"), owner);
@@ -210,7 +210,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             if (survivingSessions() >= 8) {
                 rejectStatus = 429;
                 rejectMsg = "Host session limit reached";
-            } else if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
+            } else if (isDirect && (!directCfg.enabled || !isDirectSessionCookieValidLocked(r, state))) {
                 rejectStatus = 401;
                 rejectMsg = "Authentication required.";
             } else {
@@ -262,15 +262,17 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
         }
         const bool hdr = offer.boolean("hdr", false);
+        const std::string allowedPeerIp = (!isDirect && !test) ? owner : std::string{};
         std::string sdp, ansErr;
         if (!session->answer(offer.str("sdp"), hostIPs, offer.boolean("audio",false), sdp, ansErr,
-                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr)) {
+                             codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr,
+                             allowedPeerIp)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
         std::vector<std::shared_ptr<Session>> displaced;
         {
             std::lock_guard lock(mutex);
-            if (isDirect && (!directCfg.enabled || !isDirectCookieValid(r, directCfg.token))) {
+            if (isDirect && (!directCfg.enabled || !isDirectSessionCookieValidLocked(r, state))) {
                 sessions.erase(key);
                 return replyError(res, "Authentication required.", 401);
             }
@@ -403,15 +405,15 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!probed.path.empty()) doc.root().set("path", probed.path);
         reply(res, doc);
     };
-    srv.Get("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
-        double normX = 0.0, normY = 0.0;
-        if (!parseFiniteDouble(r.get_param_value("x"), normX) ||
-            !parseFiniteDouble(r.get_param_value("y"), normY)) {
-            return replyError(res, "Supply finite x and y coordinates.", 400);
-        }
-        handleDropTarget(normX, normY, r.get_param_value("display"), res);
-    });
     srv.Post("/api/drop-target", [handleDropTarget](const Req& r, Res& res){
+        if (r.body.empty()) {
+            double normX = 0.0, normY = 0.0;
+            if (!parseFiniteDouble(r.get_param_value("x"), normX) ||
+                !parseFiniteDouble(r.get_param_value("y"), normY)) {
+                return replyError(res, "Supply finite x and y coordinates.", 400);
+            }
+            return handleDropTarget(normX, normY, r.get_param_value("display"), res);
+        }
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc || !bodyDoc.root().isObject()) return replyError(res, "Invalid JSON body", 400);
         auto body = bodyDoc.root();
@@ -472,6 +474,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         return replyError(res, "Expected clipboard text, html, or files", 400);
     });
     srv.Post("/api/files/upload", [&](const Req& r, Res& res, const http::ContentReader& reader){
+        constexpr uint64_t kMaxUploadBytes = 4ull * 1024 * 1024 * 1024; // 4 GiB
+        constexpr uint64_t kMaxDirBodyBytes = 64ull * 1024;
+        constexpr ULONGLONG kUploadStallWindowMs = 30000;
+        constexpr uint64_t kUploadMinWindowBytes = 4096;
+
         std::string filename = r.get_header_value("X-Filename");
         if (filename.empty()) filename = "file";
         std::string relativePath = r.get_header_value("X-Relative-Path");
@@ -486,7 +493,28 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         std::string uploadErr;
         int uploadStatus = 500;
         if (entryType == "directory") {
-            reader([](const char*, size_t) { return true; });
+            if (r.contentLength > kMaxDirBodyBytes) {
+                replyError(res, "Request body too large", 413);
+                return;
+            }
+            uint64_t dirBytes = 0;
+            bool dirTooLarge = false;
+            bool dirReadOk = reader([&](const char*, size_t len) {
+                if (len > kMaxDirBodyBytes || dirBytes > kMaxDirBodyBytes - len) {
+                    dirTooLarge = true;
+                    return false;
+                }
+                dirBytes += len;
+                return true;
+            });
+            if (dirTooLarge) {
+                replyError(res, "Request body too large", 413);
+                return;
+            }
+            if (!dirReadOk) {
+                replyError(res, "File upload failed", 400);
+                return;
+            }
             if (!transfer.createUploadDirectory(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
                 replyError(res, uploadErr.empty() ? "Could not create destination directory" : uploadErr, uploadStatus);
                 return;
@@ -500,6 +528,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             reply(res, doc);
             return;
         }
+        if (r.contentLength > kMaxUploadBytes) {
+            replyError(res, "File too large", 413);
+            return;
+        }
         if (!transfer.createUploadFile(filename, destination, upload, &uploadErr, relativePath, transferId, &uploadStatus, destinationPath)) {
             replyError(res, uploadErr.empty() ? "Could not create destination file" : uploadErr, uploadStatus);
             return;
@@ -510,8 +542,17 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             ~FolderLeaseGuard() { if (t && !key.empty()) t->releaseProbedFolderLease(key); }
         } folderLeaseGuard{&transfer, upload.folderLeaseKey};
         uint64_t bytes = 0;
+        uint64_t windowBytes = 0;
+        ULONGLONG windowStart = GetTickCount64();
         bool writeOk = true;
+        bool tooLarge = false;
+        bool stalled = false;
         bool ok = reader([&](const char* data, size_t len) {
+            if (len > kMaxUploadBytes || bytes > kMaxUploadBytes - len) {
+                tooLarge = true;
+                writeOk = false;
+                return false;
+            }
             http::globalTransferPacer().pace(len, res.stopFlag);
             if (res.stopFlag && res.stopFlag->load(std::memory_order_relaxed)) {
                 writeOk = false;
@@ -527,6 +568,16 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 }
                 offset += written;
                 bytes += written;
+                windowBytes += written;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (windowBytes >= kUploadMinWindowBytes) {
+                windowStart = now;
+                windowBytes = 0;
+            } else if (now >= windowStart && (now - windowStart) >= kUploadStallWindowMs) {
+                stalled = true;
+                writeOk = false;
+                return false;
             }
             return true;
         });
@@ -535,7 +586,13 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             FILE_DISPOSITION_INFO disp{TRUE};
             SetFileInformationByHandle(upload.handle, FileDispositionInfo, &disp, sizeof(disp));
             CloseHandle(upload.handle);
-            replyError(res, "File upload failed", 500);
+            if (tooLarge) {
+                replyError(res, "File too large", 413);
+            } else if (stalled) {
+                replyError(res, "Upload timed out", 408);
+            } else {
+                replyError(res, "File upload failed", 500);
+            }
             return;
         }
         CloseHandle(upload.handle);

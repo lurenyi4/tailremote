@@ -187,7 +187,7 @@ struct DirectMdnsAdvertiser::Impl {
         HMODULE mod = GetModuleHandleW(L"dnsapi.dll");
         bool owned = false;
         if (!mod) {
-            mod = LoadLibraryW(L"dnsapi.dll");
+            mod = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             owned = (mod != nullptr);
         }
         if (!mod) return false;

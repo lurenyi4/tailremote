@@ -5,14 +5,21 @@ param(
     [string]$Cache=(Join-Path $env:LOCALAPPDATA 'TailRemoteBuild'),
     [string]$OutputDir=(Join-Path (Split-Path $PSScriptRoot -Parent) 'dist'),
     [string]$SignThumbprint=$env:SIGN_THUMBPRINT,
-    [string]$SignTimestampServer=$(if ($env:SIGN_TIMESTAMP_SERVER) { $env:SIGN_TIMESTAMP_SERVER } else { 'http://timestamp.sectigo.com' }),
+    [string]$SignTimestampServer=$(if ($env:SIGN_TIMESTAMP_SERVER) { $env:SIGN_TIMESTAMP_SERVER } else { 'https://timestamp.sectigo.com' }),
     [switch]$SkipBuild
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 
+if ($Version -notmatch '^[vV]?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$' -or $Version.Contains('..')) {
+    throw "Invalid release version '$Version'. Expected semver format (e.g. 2.5.0)."
+}
+
 $signToolPath=$null
 if ($SignThumbprint) {
+    if (-not $SignTimestampServer.StartsWith('https://', [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "SignTimestampServer must use HTTPS (got '$SignTimestampServer')."
+    }
     $cmd=Get-Command signtool.exe -ErrorAction SilentlyContinue
     if ($cmd) {
         $signToolPath=$cmd.Source
@@ -100,8 +107,10 @@ try {
     if (-not $pythonExe) {
         throw "A working Python 3 interpreter is required to minify Web assets and package Windows release artifacts."
     }
-    & $pythonExe @pythonArgs -m pip install --disable-pip-version-check -r "$PSScriptRoot/requirements-release.txt"
-    if ($LASTEXITCODE -ne 0) { throw 'Windows release dependency installation failed' }
+    & $pythonExe @pythonArgs -c "import zopfli.zlib" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Python package 'zopfli' is required before running windows/release.ps1. Install pinned dependencies explicitly first: python -m pip install -r windows/requirements-release.txt"
+    }
     if (Test-Path -LiteralPath $minifyScript) {
         & $pythonExe @pythonArgs $minifyScript (Join-Path $bundle 'Web')
         if ($LASTEXITCODE -ne 0) { throw 'Web asset minification failed' }

@@ -10,6 +10,15 @@ namespace tv::http {
 namespace {
 using View = std::string_view;
 constexpr size_t headerLimit = 65536;
+constexpr size_t kMaxChunkLine = 4096;
+constexpr size_t kMaxTrailerBytes = 16384;
+constexpr size_t kMaxTrailerHeaders = 64;
+constexpr DWORD kHeaderTimeoutMs = 15000;
+constexpr DWORD kBodyTimeoutMs = 30000;
+constexpr const char* kHtmlCsp =
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 std::string lower(View text) {
     std::string result(text);
     for (auto& c : result) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
@@ -81,7 +90,7 @@ struct Input {
         if (headerDeadline) {
             ULONGLONG now = GetTickCount64();
             if (now >= headerDeadline) return false;
-            DWORD rem = DWORD(std::min<ULONGLONG>(30000, headerDeadline - now));
+            DWORD rem = DWORD(std::min<ULONGLONG>(kBodyTimeoutMs, headerDeadline - now));
             if (rem == 0) rem = 1;
             setRecvTimeout(rem);
         }
@@ -118,9 +127,14 @@ struct Input {
         return true;
     }
     bool chunks(const Sink& consume) {
+        struct ChunkDeadlineReset {
+            Input& in;
+            ~ChunkDeadlineReset() { in.headerDeadline = 0; in.setRecvTimeout(kBodyTimeoutMs); }
+        } reset{*this};
         std::string s;
         for (;;) {
-            size_t budget = headerLimit;
+            headerDeadline = GetTickCount64() + kHeaderTimeoutMs;
+            size_t budget = kMaxChunkLine;
             if (line(s, budget) != 200) return false;
             uint64_t n;
             auto semi = View(s).find(';');
@@ -144,30 +158,33 @@ struct Input {
             }
             if (!n) {
                 View k, v;
-                while (line(s, budget) == 200) {
+                size_t trailerBudget = kMaxTrailerBytes;
+                size_t trailerCount = 0;
+                while (line(s, trailerBudget) == 200) {
                     if (s.empty()) return true;
-                    if (!field(s, k, v)) return false;
+                    if (++trailerCount > kMaxTrailerHeaders || !field(s, k, v)) return false;
                 }
                 return false;
             }
+            headerDeadline = 0;
+            setRecvTimeout(kBodyTimeoutMs);
             if (!bytes(n, consume)) return false;
+            headerDeadline = GetTickCount64() + kHeaderTimeoutMs;
             budget = 2;
             if (line(s, budget) != 200 || !s.empty()) return false;
         }
     }
 };
 
-int headers(Input& in, Request& req) {
+int headers(Input& in, Request& req, ULONGLONG startAt) {
     size_t budget = headerLimit;
     std::string s;
-    in.headerDeadline = 0;
-    in.setRecvTimeout(30000);
-    if (!in.refill()) return 0;
-    in.headerDeadline = GetTickCount64() + 30000;
+    in.headerDeadline = startAt + kHeaderTimeoutMs;
     struct DeadlineReset {
         Input& in;
-        ~DeadlineReset() { in.headerDeadline = 0; in.setRecvTimeout(30000); }
+        ~DeadlineReset() { in.headerDeadline = 0; in.setRecvTimeout(kBodyTimeoutMs); }
     } reset{in};
+    if (!in.refill()) return 0;
     int status = in.line(s, budget);
     if (status != 200) return status;
     View start(s);
@@ -199,7 +216,7 @@ int headers(Input& in, Request& req) {
         } else {
             auto [it, inserted] = req.headers.try_emplace(key, v);
             if (!inserted) {
-                if (key == "host" || key == "transfer-encoding") return 400;
+                if (key == "host" || key == "transfer-encoding" || key == "origin" || key == "sec-fetch-site") return 400;
                 it->second += ", ";
                 it->second += v;
             }
@@ -240,10 +257,21 @@ bool closeRequested(const Request& req) {
 }
 bool respond(SOCKET s, Response& res, bool head, bool close) {
     bool hasCacheControl = false;
-    for (const auto& [k, _] : res.headers) {
-        if (lower(k) == "cache-control") { hasCacheControl = true; break; }
+    bool hasCsp = false;
+    bool hasReferrerPolicy = false;
+    bool isHtml = false;
+    for (const auto& [k, v] : res.headers) {
+        const std::string lk = lower(k);
+        if (lk == "cache-control") hasCacheControl = true;
+        else if (lk == "content-security-policy") hasCsp = true;
+        else if (lk == "referrer-policy") hasReferrerPolicy = true;
+        else if (lk == "content-type" && lower(v).starts_with("text/html")) isHtml = true;
     }
     if (!hasCacheControl) res.set_header("Cache-Control", "no-store");
+    if (isHtml) {
+        if (!hasCsp) res.set_header("Content-Security-Policy", kHtmlCsp);
+        if (!hasReferrerPolicy) res.set_header("Referrer-Policy", "no-referrer");
+    }
     res.set_header("X-Content-Type-Options", "nosniff");
     res.set_header("X-Frame-Options", "DENY");
     res.set_header("Content-Length", std::to_string(res.provider ? res.fileSize : res.body.size()));
@@ -414,7 +442,7 @@ bool Server::staticFile(const std::string& path, Response& res) const {
         file = fs::join(file, wpart);
     }
     file = fs::canonicalPath(file);
-    if (file.empty() || !fs::isRegularFile(file)) return false;
+    if (file.empty() || !fs::isRegularFile(file) || fs::isReparsePoint(file)) return false;
     if (!fs::isPathWithinRoot(file, root)) return false;
     std::wstring wext = fs::extension(file);
     std::string ext;
@@ -423,21 +451,25 @@ bool Server::staticFile(const std::string& path, Response& res) const {
         if (c < 0x80) ext.push_back(static_cast<char>(c));
         else { ext.clear(); break; }
     }
-    static const Fields types{{".html","text/html"},{".js","text/javascript"},{".css","text/css"},
+    static const Fields types{{".html","text/html; charset=utf-8"},{".js","text/javascript"},{".css","text/css"},
+                              {".json","application/json; charset=utf-8"},
                               {".webp","image/webp"},{".png","image/png"},{".svg","image/svg+xml"}};
     auto it = types.find(lower(ext));
     return res.file(file, it == types.end() ? "application/octet-stream" : it->second);
 }
 
-void Server::serve(SOCKET s, std::string peer, int port) {
+void Server::serve(SOCKET s, std::string peer, int port, ULONGLONG acceptedAt) {
     Input input{s, {}, {}};
+    bool firstRequest = true;
     for (;;) {
         Request req;
         req.remote_addr = peer;
         req.remote_port = port;
         Response res;
         res.stopFlag = &stopping_;
-        int status = headers(input, req);
+        const ULONGLONG reqStart = firstRequest ? acceptedAt : GetTickCount64();
+        firstRequest = false;
+        int status = headers(input, req, reqStart);
         if (!status) break;
         bool chunked = req.has_header("transfer-encoding");
         bool consumed = !chunked && !req.contentLength;
@@ -457,15 +489,35 @@ void Server::serve(SOCKET s, std::string peer, int port) {
                 return r.method == method && match(r.path, req);
             });
             if (route == routes.end()) {
-                if (method != "GET" || !staticFile(req.path, res)) res.status = 404;
+                std::vector<std::string> allowed;
+                for (const auto& r : routes) {
+                    Request probe;
+                    probe.path = req.path;
+                    if (match(r.path, probe)) {
+                        insertUnique(allowed, r.method);
+                        if (r.method == "GET") insertUnique(allowed, std::string("HEAD"));
+                    }
+                }
+                if (!allowed.empty()) {
+                    std::string allowHeader;
+                    for (size_t i = 0; i < allowed.size(); ++i) {
+                        if (i > 0) allowHeader += ", ";
+                        allowHeader += allowed[i];
+                    }
+                    res.status = 405;
+                    res.set_header("Allow", std::move(allowHeader));
+                    res.set_content(R"({"error":"Method not allowed"})", "application/json");
+                } else if (method != "GET" || !staticFile(req.path, res)) {
+                    res.status = 404;
+                }
             } else if (route->stream) route->stream(req, res, read);
             else {
                 bool ok = (method == "GET");
                 if (!ok) {
-                    input.headerDeadline = GetTickCount64() + 30000;
+                    input.headerDeadline = GetTickCount64() + kBodyTimeoutMs;
                     struct BodyDeadlineReset {
                         Input& in;
-                        ~BodyDeadlineReset() { in.headerDeadline = 0; in.setRecvTimeout(30000); }
+                        ~BodyDeadlineReset() { in.headerDeadline = 0; in.setRecvTimeout(kBodyTimeoutMs); }
                     } bodyReset{input};
                     ok = read([&](const char* p, size_t n){ req.body.append(p, n); return true; });
                 }
@@ -504,11 +556,17 @@ int Server::bind(const char* address, int port) {
         stopping_.store(false, std::memory_order_release);
         result = ntohs(bound.ss_family == AF_INET ? reinterpret_cast<sockaddr_in*>(&bound)->sin_port
                                                   : reinterpret_cast<sockaddr_in6*>(&bound)->sin6_port);
+        boundPort_.store(static_cast<uint16_t>(result), std::memory_order_release);
     } else if (s != INVALID_SOCKET) closesocket(s);
     freeaddrinfo(ai);
     return result;
 }
 void Server::listen_after_bind() {
+    auto normalizePeerKey = [](const std::string& raw) -> std::string {
+        std::string s = lower(raw);
+        if (s.starts_with("::ffff:")) return s.substr(7);
+        return s;
+    };
     std::unique_lock lock(mutex);
     while (listener != INVALID_SOCKET) {
         SOCKET listening = listener;
@@ -516,7 +574,13 @@ void Server::listen_after_bind() {
         sockaddr_storage addr{};
         int len = sizeof(addr);
         SOCKET s = accept(listening, reinterpret_cast<sockaddr*>(&addr), &len);
+        const ULONGLONG acceptedAt = GetTickCount64();
         int acceptErr = (s == INVALID_SOCKET) ? WSAGetLastError() : 0;
+        char host[NI_MAXHOST]{};
+        char portBuf[NI_MAXSERV]{};
+        const bool haveName = (s != INVALID_SOCKET) &&
+            (getnameinfo(reinterpret_cast<const sockaddr*>(&addr), len, host, sizeof(host),
+                         portBuf, sizeof(portBuf), NI_NUMERICHOST | NI_NUMERICSERV) == 0);
         lock.lock();
         if (s == INVALID_SOCKET) {
             if (listener == INVALID_SOCKET) break;
@@ -527,24 +591,36 @@ void Server::listen_after_bind() {
             }
             break;
         }
-        if (listener == INVALID_SOCKET || workers.size() >= 64) { closesocket(s); continue; }
+        if (listener == INVALID_SOCKET || !haveName || workers.size() >= 64) { closesocket(s); continue; }
+        std::string peerStr(host);
+        const int peerPort = std::atoi(portBuf);
+        std::string peerKey = normalizePeerKey(peerStr);
+        if (maxPerIp_ > 0) {
+            if (auto it = peerCounts.find(peerKey); it != peerCounts.end() && it->second >= maxPerIp_) {
+                closesocket(s);
+                continue;
+            }
+        }
         BOOL nodelay = TRUE;
         (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        DWORD ms = 30000;
-        if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&ms), sizeof(ms)) ||
-            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&ms), sizeof(ms))) {
+        DWORD rcvMs = kHeaderTimeoutMs;
+        DWORD sndMs = kBodyTimeoutMs;
+        if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&rcvMs), sizeof(rcvMs)) ||
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&sndMs), sizeof(sndMs))) {
             closesocket(s);
             continue;
         }
         insertUnique(workers, s);
-        std::thread([this, s, addr, len]{
-            char host[NI_MAXHOST], port[NI_MAXSERV];
-            if (!getnameinfo(reinterpret_cast<const sockaddr*>(&addr), len, host, sizeof(host),
-                             port, sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV))
-                serve(s, host, std::atoi(port));
+        ++peerCounts[peerKey];
+        std::thread([this, s, peerStr = std::move(peerStr), peerPort, peerKey = std::move(peerKey), acceptedAt]{
+            serve(s, peerStr, peerPort, acceptedAt);
             std::lock_guard finished(mutex);
             closesocket(s);
             std::erase(workers, s);
+            if (auto it = peerCounts.find(peerKey); it != peerCounts.end()) {
+                if (it->second <= 1) peerCounts.erase(it);
+                else --it->second;
+            }
             done.notify_all();
         }).detach();
     }
@@ -553,6 +629,7 @@ void Server::listen_after_bind() {
 void Server::stop() {
     std::lock_guard lock(mutex);
     stopping_.store(true, std::memory_order_release);
+    boundPort_.store(0, std::memory_order_release);
     if (listener != INVALID_SOCKET) { closesocket(listener); listener = INVALID_SOCKET; }
     for (auto s : workers) {
         shutdown(s, SD_BOTH);

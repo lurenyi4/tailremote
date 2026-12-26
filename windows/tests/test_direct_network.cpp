@@ -152,7 +152,7 @@ int main() {
         };
         auto resolveInstance = [&](const std::wstring& fullName, ResolveResult& out) -> bool {
             HMODULE dnsapi = GetModuleHandleW(L"dnsapi.dll");
-            if (!dnsapi) dnsapi = LoadLibraryW(L"dnsapi.dll");
+            if (!dnsapi) dnsapi = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!dnsapi) return false;
             using FnResolve = DNS_STATUS(WINAPI*)(PDNS_SERVICE_RESOLVE_REQUEST, PDNS_SERVICE_CANCEL);
             using FnResolveCancel = DNS_STATUS(WINAPI*)(PDNS_SERVICE_CANCEL);
@@ -260,7 +260,7 @@ int main() {
 
         auto resolveTailscale = [&](const std::wstring& fullName) -> bool {
             HMODULE dnsapi = GetModuleHandleW(L"dnsapi.dll");
-            if (!dnsapi) dnsapi = LoadLibraryW(L"dnsapi.dll");
+            if (!dnsapi) dnsapi = LoadLibraryExW(L"dnsapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!dnsapi) return false;
             using FnResolve = DNS_STATUS(WINAPI*)(PDNS_SERVICE_RESOLVE_REQUEST, PDNS_SERVICE_CANCEL);
             using FnResolveCancel = DNS_STATUS(WINAPI*)(PDNS_SERVICE_CANCEL);
@@ -346,10 +346,11 @@ int main() {
         CHECK(tsCleared);
     }
 
+    // 5. Direct Mode default-off config & anti-DNS-rebinding Host validation
     {
         auto emptyDoc = JsonDoc::parse("{}");
         auto unsetNoTS = parseDirectConfig(emptyDoc.root(), false);
-        CHECK(unsetNoTS.enabled);
+        CHECK(!unsetNoTS.enabled);
         CHECK(unsetNoTS.port == DirectConfig::kDefaultPort);
 
         auto unsetWithTS = parseDirectConfig(emptyDoc.root(), true);
@@ -357,7 +358,7 @@ int main() {
         CHECK(unsetWithTS.port == DirectConfig::kDefaultPort);
 
         auto missingBoolDoc = JsonDoc::parse(R"({"directNetwork":{"port":8444}})");
-        CHECK(parseDirectConfig(missingBoolDoc.root(), false).enabled);
+        CHECK(!parseDirectConfig(missingBoolDoc.root(), false).enabled);
         CHECK(!parseDirectConfig(missingBoolDoc.root(), true).enabled);
 
         auto explicitFalseDoc = JsonDoc::parse(R"({"directNetwork":{"enabled":false,"port":7444,"token":"A3K9M7"}})");
@@ -375,6 +376,23 @@ int main() {
         CHECK(explicitTrueWithTS.enabled);
         CHECK(explicitTrueWithTS.port == 8444);
         CHECK(explicitTrueWithTS.token == "B4M7N9");
+
+        CHECK(isAllowedDirectHostHeader("127.0.0.1:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("[::1]:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("localhost:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("LOCALHOST:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("workstation.local:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("192.168.1.20:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("[::ffff:192.168.1.20]:7444", 7444, active, linkLocal));
+        CHECK(isAllowedDirectHostHeader("169.254.10.20:7444", 7444, active, linkLocal));
+
+        CHECK(!isAllowedDirectHostHeader("evil.example:7444", 7444, active, linkLocal));
+        CHECK(!isAllowedDirectHostHeader("evil.com.local:7444", 7444, active, linkLocal));
+        CHECK(!isAllowedDirectHostHeader("-bad.local:7444", 7444, active, linkLocal));
+        CHECK(!isAllowedDirectHostHeader("192.168.1.99:7444", 7444, active, linkLocal));
+        CHECK(!isAllowedDirectHostHeader("127.0.0.1:9999", 7444, active, linkLocal));
+        CHECK(!isAllowedDirectHostHeader("127.0.0.1", 7444, active, linkLocal));
+        CHECK(!isAllowedDirectHostHeader("", 7444, active, linkLocal));
     }
 
     std::puts("test_direct_network: ALL PASSED");

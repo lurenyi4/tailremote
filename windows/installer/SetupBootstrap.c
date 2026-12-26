@@ -8,6 +8,25 @@
 
 #define PAYLOAD_RES_ID 201
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+#ifndef BCRYPT_USE_SYSTEM_PREFERRED_RNG
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002
+#endif
+
+#ifndef SDDL_REVISION_1
+#define SDDL_REVISION_1 1
+#endif
+
+#if defined(_MSC_VER) && defined(_M_X64)
+/* Provides a Load Configuration Directory in this /NODEFAULTLIB image so /DEPENDENTLOADFLAG:0x800 takes effect. */
+const IMAGE_LOAD_CONFIG_DIRECTORY _load_config_used = {
+    sizeof(IMAGE_LOAD_CONFIG_DIRECTORY)
+};
+#endif
+
 /* Minimal CRT-free memory helpers */
 #pragma function(memset)
 void *memset(void *dst, int val, size_t len) {
@@ -79,20 +98,152 @@ static int wcat_quoted(wchar_t *dst, size_t cap, const wchar_t *arg) {
     return 1;
 }
 
-static void wappend_u64(wchar_t *dst, size_t cap, uint64_t v) {
-    wchar_t tmp[24];
-    int n = 0;
-    if (v == 0) {
-        tmp[n++] = L'0';
-    } else {
-        while (v && n < 23) {
-            tmp[n++] = (wchar_t)(L'0' + (v % 10));
-            v /= 10;
-        }
+static void harden_dll_search_path(void) {
+    typedef BOOL (WINAPI *PFN_SetDefaultDllDirectories)(DWORD);
+    typedef BOOL (WINAPI *PFN_SetDllDirectoryW)(LPCWSTR);
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!hKernel32) return;
+    PFN_SetDefaultDllDirectories pSetDefaultDllDirectories =
+        (PFN_SetDefaultDllDirectories)GetProcAddress(hKernel32, "SetDefaultDllDirectories");
+    if (pSetDefaultDllDirectories) {
+        pSetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
-    size_t d = wlen(dst);
-    while (n > 0 && d + 1 < cap) dst[d++] = tmp[--n];
-    dst[d] = 0;
+    PFN_SetDllDirectoryW pSetDllDirectoryW =
+        (PFN_SetDllDirectoryW)GetProcAddress(hKernel32, "SetDllDirectoryW");
+    if (pSetDllDirectoryW) {
+        pSetDllDirectoryW(L"");
+    }
+}
+
+typedef LONG (WINAPI *PFN_BCryptGenRandom)(PVOID, PUCHAR, ULONG, ULONG);
+
+static int generate_csprng_hex128(PFN_BCryptGenRandom pBCryptGenRandom, wchar_t *out, size_t outCap) {
+    static const wchar_t kHex[] = L"0123456789abcdef";
+    unsigned char raw[16];
+    if (!pBCryptGenRandom || outCap < 33) return 0;
+    if (pBCryptGenRandom(NULL, raw, (ULONG)sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        out[i * 2] = kHex[raw[i] >> 4];
+        out[i * 2 + 1] = kHex[raw[i] & 0x0Fu];
+    }
+    out[32] = 0;
+    return 1;
+}
+
+static int is_process_elevated_or_system(HMODULE hAdvapi) {
+    typedef BOOL (WINAPI *PFN_OpenProcessToken)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *PFN_GetTokenInformation)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    PFN_OpenProcessToken pOpenProcessToken =
+        (PFN_OpenProcessToken)GetProcAddress(hAdvapi, "OpenProcessToken");
+    PFN_GetTokenInformation pGetTokenInformation =
+        (PFN_GetTokenInformation)GetProcAddress(hAdvapi, "GetTokenInformation");
+    if (!pOpenProcessToken || !pGetTokenInformation) {
+        return 1; /* Fail safe to admin+SYSTEM-only DACL */
+    }
+    HANDLE tok = NULL;
+    if (!pOpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        return 1;
+    }
+    TOKEN_ELEVATION elev;
+    memset(&elev, 0, sizeof(elev));
+    DWORD sz = sizeof(elev);
+    int elevated = 1;
+    if (pGetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz)) {
+        elevated = (elev.TokenIsElevated != 0) ? 1 : 0;
+    }
+    CloseHandle(tok);
+    return elevated;
+}
+
+static int verify_created_stage_dir(const wchar_t *dirPath) {
+    HANDLE h = CreateFileW(dirPath, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    int ok = GetFileInformationByHandle(h, &info) &&
+             (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+             (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+    CloseHandle(h);
+    return ok;
+}
+
+static int create_protected_stage_dir(const wchar_t *tmpBase, wchar_t *stageDirOut, size_t stageDirCap) {
+    typedef BOOL (WINAPI *PFN_ConvertStringSecurityDescriptorToSecurityDescriptorW)(
+        LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+
+    HMODULE hBcrypt = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hBcrypt) return 0;
+    PFN_BCryptGenRandom pBCryptGenRandom =
+        (PFN_BCryptGenRandom)GetProcAddress(hBcrypt, "BCryptGenRandom");
+    if (!pBCryptGenRandom) {
+        FreeLibrary(hBcrypt);
+        return 0;
+    }
+
+    HMODULE hAdvapi = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hAdvapi) {
+        FreeLibrary(hBcrypt);
+        return 0;
+    }
+    PFN_ConvertStringSecurityDescriptorToSecurityDescriptorW pConvertSddl =
+        (PFN_ConvertStringSecurityDescriptorToSecurityDescriptorW)GetProcAddress(
+            hAdvapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
+    if (!pConvertSddl) {
+        FreeLibrary(hAdvapi);
+        FreeLibrary(hBcrypt);
+        return 0;
+    }
+
+    const int elevated = is_process_elevated_or_system(hAdvapi);
+    const wchar_t *sddl = elevated
+        ? L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
+        : L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;OW)";
+
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!pConvertSddl(sddl, SDDL_REVISION_1, &sd, NULL) || !sd) {
+        FreeLibrary(hAdvapi);
+        FreeLibrary(hBcrypt);
+        return 0;
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = sd;
+    sa.bInheritHandle = FALSE;
+
+    int createdDir = 0;
+    wchar_t hexNonce[33];
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        if (!generate_csprng_hex128(pBCryptGenRandom, hexNonce, 33)) {
+            break;
+        }
+        stageDirOut[0] = 0;
+        if (!wcat_checked(stageDirOut, stageDirCap, tmpBase) ||
+            !wcat_checked(stageDirOut, stageDirCap, L"TailRemote-setup-") ||
+            !wcat_checked(stageDirOut, stageDirCap, hexNonce)) {
+            break;
+        }
+        if (CreateDirectoryW(stageDirOut, &sa)) {
+            if (verify_created_stage_dir(stageDirOut)) {
+                createdDir = 1;
+            } else {
+                RemoveDirectoryW(stageDirOut);
+            }
+            break;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
+    }
+
+    LocalFree(sd);
+    FreeLibrary(hAdvapi);
+    FreeLibrary(hBcrypt);
+    return createdDir;
 }
 
 static int is_silent_cmdline(const wchar_t *cmd) {
@@ -170,7 +321,9 @@ static void remove_tree(const wchar_t *dir) {
                         remove_tree(child);
                     }
                 } else {
-                    SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                        SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                    }
                     DeleteFileW(child);
                 }
             } while (FindNextFileW(h, &fd));
@@ -184,6 +337,8 @@ static void remove_tree(const wchar_t *dir) {
 }
 
 void WINAPI wWinMainCRTStartup(void) {
+    harden_dll_search_path();
+
     const wchar_t *fullCmd = GetCommandLineW();
     const wchar_t *extraArgs = skip_argv0(fullCmd);
     int silent = is_silent_cmdline(extraArgs);
@@ -240,26 +395,9 @@ void WINAPI wWinMainCRTStartup(void) {
     }
 
     static wchar_t stageDir[512];
-    int createdDir = 0;
-    LARGE_INTEGER qpc;
-    QueryPerformanceCounter(&qpc);
-    uint64_t nonce = ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)qpc.QuadPart ^ (uint64_t)GetTickCount64();
-    for (uint64_t attempt = 0; attempt < 32; ++attempt) {
-        stageDir[0] = 0;
-        if (!wcat_checked(stageDir, 512, tmpBase) ||
-            !wcat_checked(stageDir, 512, L"TailRemote-setup-")) {
-            break;
-        }
-        wappend_u64(stageDir, 512, nonce + attempt * 0x9E3779B97F4A7C15ULL);
-        if (CreateDirectoryW(stageDir, NULL)) {
-            createdDir = 1;
-            break;
-        }
-        if (GetLastError() != ERROR_ALREADY_EXISTS) break;
-    }
-    if (!createdDir) {
+    if (!create_protected_stage_dir(tmpBase, stageDir, 512)) {
         VirtualFree(tarBuf, 0, MEM_RELEASE);
-        fail_msg(L"Could not create temporary staging directory.", silent);
+        fail_msg(L"Could not create protected temporary staging directory.", silent);
         ExitProcess(1);
     }
 
@@ -281,12 +419,25 @@ void WINAPI wWinMainCRTStartup(void) {
     wcat_checked(exePath, 700, payloadDir);
     wcat_checked(exePath, 700, L"\\TailRemote.exe");
 
-    if (GetFileAttributesW(exePath) == INVALID_FILE_ATTRIBUTES) {
+    DWORD exeAttr = GetFileAttributesW(exePath);
+    if (exeAttr == INVALID_FILE_ATTRIBUTES) {
         payloadDir[0] = 0;
         wcat_checked(payloadDir, 640, stageDir);
         exePath[0] = 0;
         wcat_checked(exePath, 700, payloadDir);
         wcat_checked(exePath, 700, L"\\TailRemote.exe");
+        exeAttr = GetFileAttributesW(exePath);
+    }
+
+    DWORD payloadDirAttr = GetFileAttributesW(payloadDir);
+    if (payloadDirAttr == INVALID_FILE_ATTRIBUTES ||
+        (payloadDirAttr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (payloadDirAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        exeAttr == INVALID_FILE_ATTRIBUTES ||
+        (exeAttr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        remove_tree(stageDir);
+        fail_msg(L"Extracted installer files are invalid.", silent);
+        ExitProcess(1);
     }
 
     size_t extraLen = extraArgs ? wlen(extraArgs) : 0;

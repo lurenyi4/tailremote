@@ -1,6 +1,7 @@
 #include "Updater.h"
 #include "UpdaterInternal.h"
 #include "HttpClient.h"
+#include "ProtectedFs.h"
 #include "WinFs.h"
 #include <windows.h>
 #include "Json.h"
@@ -71,7 +72,7 @@ SemVer parseSemVer(std::string s) {
     }
     int a = 0, b = 0, c = 0;
     int count = std::sscanf(s.c_str(), "%d.%d.%d", &a, &b, &c);
-    if (count < 2) return v;
+    if (count < 2 || a < 0 || b < 0 || c < 0) return v;
     v.major = a;
     v.minor = b;
     v.patch = (count >= 3) ? c : 0;
@@ -83,7 +84,8 @@ bool httpGetToString(const std::wstring& url, std::string& body, std::string& er
                      int connectTimeoutMs = 10000, int recvTimeoutMs = 15000) {
     return tv::http::getString(url, body, error, L"TailRemote-Updater/1.0",
                                L"Accept: application/json\r\nCache-Control: no-cache\r\n",
-                               2 * 1024 * 1024, connectTimeoutMs, recvTimeoutMs);
+                               2 * 1024 * 1024, connectTimeoutMs, recvTimeoutMs,
+                               [](const std::wstring& candidate) { return isApprovedUpdateUrlW(candidate); });
 }
 
 std::wstring regReadString(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
@@ -103,24 +105,119 @@ std::string archKeyBase() {
 
 } // namespace
 
-std::string currentVersion() {
-    auto self = detail::selfExecutablePath();
-    if (!self.empty()) {
-        DWORD handle = 0;
-        DWORD size = GetFileVersionInfoSizeW(self.c_str(), &handle);
-        if (size > 0) {
-            std::vector<uint8_t> buf(size);
-            if (GetFileVersionInfoW(self.c_str(), 0, size, buf.data())) {
-                VS_FIXEDFILEINFO* fi = nullptr;
-                UINT len = 0;
-                if (VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &len) && fi) {
-                    int major = HIWORD(fi->dwFileVersionMS);
-                    int minor = LOWORD(fi->dwFileVersionMS);
-                    int patch = HIWORD(fi->dwFileVersionLS);
-                    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
-                }
-            }
+bool isValidUpdateVersion(std::string_view version) {
+    if (version.empty() || version.size() > 64) return false;
+    size_t pos = 0;
+    for (int part = 0; part < 3; ++part) {
+        if (part > 0) {
+            if (pos >= version.size() || version[pos] != '.') return false;
+            ++pos;
         }
+        size_t digits = 0;
+        while (pos < version.size() && version[pos] >= '0' && version[pos] <= '9') {
+            ++pos;
+            ++digits;
+            if (digits > 6) return false;
+        }
+        if (digits == 0) return false;
+    }
+    if (pos == version.size()) return true;
+    if (version[pos] != '-') return false;
+    ++pos;
+    if (pos >= version.size()) return false;
+    if (version[pos] == '.' || version[pos] == '-' || version.back() == '.' || version.back() == '-') {
+        return false;
+    }
+    bool prevDot = false;
+    for (; pos < version.size(); ++pos) {
+        const char c = version[pos];
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') || c == '.' || c == '-';
+        if (!ok) return false;
+        if (c == '.') {
+            if (prevDot) return false; // reject ".."
+            prevDot = true;
+        } else {
+            prevDot = false;
+        }
+    }
+    return true;
+}
+
+bool isApprovedUpdateUrl(std::string_view url) {
+    if (url.size() <= 8 || url.size() > 8192) return false;
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    const std::string scheme = detail::toLowerAscii(std::string(url.substr(0, 8)));
+    if (scheme != "https://") return false;
+
+    const std::string_view rest = url.substr(8);
+    const size_t slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size()) return false;
+    const std::string_view authority = rest.substr(0, slash);
+    if (authority.find('@') != std::string_view::npos ||
+        authority.find('\\') != std::string_view::npos ||
+        authority.find('?') != std::string_view::npos ||
+        authority.find('#') != std::string_view::npos) {
+        return false;
+    }
+
+    std::string_view hostView = authority;
+    const size_t colon = authority.find(':');
+    if (colon != std::string_view::npos) {
+        if (authority.substr(colon) != ":443") return false;
+        hostView = authority.substr(0, colon);
+    }
+    if (hostView.empty()) return false;
+
+    const std::string host = detail::toLowerAscii(std::string(hostView));
+    static constexpr std::string_view kAllowedHosts[] = {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "dl.tailremote.com",
+        "updates.tailremote.com",
+    };
+    for (const auto allowed : kAllowedHosts) {
+        if (host == allowed) return true;
+    }
+    return false;
+}
+
+bool isApprovedUpdateUrlW(std::wstring_view url) {
+    if (url.size() <= 8 || url.size() > 8192) return false;
+    std::string ascii;
+    ascii.reserve(url.size());
+    for (wchar_t wc : url) {
+        if (wc <= 0x20 || wc >= 0x7f) return false;
+        ascii.push_back(static_cast<char>(wc));
+    }
+    return isApprovedUpdateUrl(ascii);
+}
+
+std::string queryFileVersion(const std::wstring& filePath) {
+    if (filePath.empty() || fs::isReparsePoint(filePath) || !fs::isRegularFile(filePath)) return {};
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(filePath.c_str(), &handle);
+    if (size == 0 || size > 4 * 1024 * 1024) return {};
+    std::vector<uint8_t> buf(size);
+    if (!GetFileVersionInfoW(filePath.c_str(), 0, size, buf.data())) return {};
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT len = 0;
+    if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &len) || !fi ||
+        len < sizeof(VS_FIXEDFILEINFO)) {
+        return {};
+    }
+    int major = HIWORD(fi->dwFileVersionMS);
+    int minor = LOWORD(fi->dwFileVersionMS);
+    int patch = HIWORD(fi->dwFileVersionLS);
+    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+}
+
+std::string currentVersion() {
+    if (auto ver = queryFileVersion(detail::selfExecutablePath()); !ver.empty()) {
+        return ver;
     }
     return "1.0.0";
 }
@@ -141,7 +238,11 @@ bool isInstalledBuild() {
     auto dir = detail::selfExecutableDir();
     if (dir.empty()) return false;
     if (fs::exists(fs::join(dir, L"Uninstall.exe"))) return true;
-    for (HKEY root : {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER}) {
+    const bool elevated = fs::isCurrentProcessElevated();
+    const HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+    const size_t rootCount = elevated ? 1u : 2u;
+    for (size_t i = 0; i < rootCount; ++i) {
+        HKEY root = roots[i];
         auto loc = regReadString(root, L"Software\\TailRemote", L"InstallLocation");
         if (!loc.empty() && detail::pathsEquivalent(loc, dir)) return true;
         auto uninst = regReadString(root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TailRemote", L"InstallLocation");
@@ -158,6 +259,10 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
 
     std::string body, err;
     const std::wstring url = manifestUrlOverride.empty() ? std::wstring(kManifestUrl) : manifestUrlOverride;
+    if (!isApprovedUpdateUrlW(url)) {
+        res.error = "Invalid update manifest URL";
+        return res;
+    }
     if (!httpGetToString(url, body, err)) {
         res.error = err;
         return res;
@@ -199,7 +304,7 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
         plat = platforms[setupKey];
         chosenSetup = true;
     } else {
-        if (topVer.empty()) {
+        if (topVer.empty() || !isValidUpdateVersion(topVer)) {
             res.error = "Invalid update manifest";
             return res;
         }
@@ -209,8 +314,8 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
 
     std::string remoteVer = trimWS(plat.str("version"));
     if (remoteVer.empty()) remoteVer = topVer;
-    if (remoteVer.empty()) {
-        res.error = "Invalid update manifest";
+    if (!isValidUpdateVersion(remoteVer)) {
+        res.error = "Invalid update version in manifest";
         return res;
     }
 
@@ -226,7 +331,7 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
     plat["urls"].forEachArray([&](JsonVal u) {
         if (u.isString()) {
             auto s = u.str();
-            if (!s.empty()) urls.push_back(std::move(s));
+            if (isApprovedUpdateUrl(s)) urls.push_back(std::move(s));
         }
     });
     std::string sha = plat.str("sha256");

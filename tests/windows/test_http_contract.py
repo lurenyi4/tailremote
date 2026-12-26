@@ -75,6 +75,8 @@ class HTTPContract(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='tailremote-http-')
         self.root = Path(self.tmp.name); self.web = self.root / 'Web'; self.web.mkdir()
+        (self.web / 'i18n').mkdir()
+        (self.web / 'i18n' / 'en.json').write_bytes(b'{"hello":"world"}')
         self.files = self.root / 'files'; self.files.mkdir()
         self.index = b'<!doctype html><title>HTTP contract fixture</title>'
         (self.web / 'index.html').write_bytes(self.index)
@@ -143,6 +145,18 @@ class HTTPContract(unittest.TestCase):
         p = unused_port(); cfg = self.direct(p)
         self.wait(lambda: self.request(port=p)[0] == 200)
         return p, cfg['token']
+    def parse_cookie(self, set_cookie_header):
+        first = set_cookie_header.split(';', 1)[0]
+        self.assertTrue(first.startswith('tr_direct='), set_cookie_header)
+        return first.split('=', 1)[1]
+    def direct_login(self, port, token):
+        origin = f'http://127.0.0.1:{port}'
+        r = self.post('/api/auth', json.dumps({'token': token}).encode(), headers={'Origin': origin}, port=port)
+        self.assertEqual(r[0], 200, r)
+        sid = self.parse_cookie(r[1]['set-cookie'])
+        self.assertEqual(len(sid), 64)
+        self.assertNotEqual(sid, token)
+        return sid
     def upload(self, name, body, chunked=False, **kw):
         h = {'Origin': self.origin, 'X-Filename': name}; h.update(kw.pop('headers', {}))
         if chunked:
@@ -246,16 +260,43 @@ class HTTPContract(unittest.TestCase):
             except PermissionError: return False
         self.wait(released)
     def test_static_mime_head_traversal(self):
+        expected_csp = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        )
         for path in ['/', '/display/1']:
             r = self.request(path); self.assertEqual(r[0], 200); self.assertEqual(r[2], self.index)
             self.assertEqual(r[1]['content-type'], 'text/html; charset=utf-8')
+            self.assertEqual(r[1]['content-security-policy'], expected_csp)
+            self.assertEqual(r[1]['referrer-policy'], 'no-referrer')
             self.assertEqual(r[1]['x-frame-options'], 'DENY'); self.assertEqual(r[1]['x-content-type-options'], 'nosniff')
         for file, mime in [('app.js', 'text/javascript'), ('style.css','text/css'), ('image.webp','image/webp'), ('icon.png','image/png'), ('icon.svg','image/svg+xml'), ('app.webmanifest','application/octet-stream')]:
             with self.subTest(file=file):
                 r = self.request('/'+file); self.assertEqual(r[0], 200); self.assertEqual(r[1]['content-type'], mime)
                 self.assertEqual(r[2], ('fixture:'+file).encode()); head=self.request('/'+file, 'HEAD'); self.assertEqual(head[0],200); self.assertEqual(head[2], b''); self.assertEqual(int(head[1]['content-length']),len(r[2]))
-        for p in ['/../private.txt', '/%2e%2e/private.txt', '/sub/file.js', '/missing.js']:
+        r_i18n = self.request('/i18n/en.json')
+        self.assertEqual(r_i18n[0], 200)
+        self.assertEqual(r_i18n[1]['content-type'], 'application/json; charset=utf-8')
+        self.assertEqual(r_i18n[2], b'{"hello":"world"}')
+        for p in ['/../private.txt', '/%2e%2e/private.txt', '/i18n/../private.txt', '/i18n/%2e%2e/private.txt', '/sub/file.js', '/missing.js']:
             self.assertEqual(self.request(p)[0], 404)
+    def test_initial_status_json_script_tag(self):
+        (self.web / 'index.html').write_bytes(b'<!doctype html><html><head><script src="/boot.js"></script></head><body></body></html>')
+        r = self.request('/')
+        self.assertEqual(r[0], 200)
+        self.assertIn(b'<script type="application/json" id="tr-initial-status">', r[2])
+        self.assertNotIn(b'window.__trInitialStatus=', r[2])
+        self.assertEqual(r[1]['referrer-policy'], 'no-referrer')
+        self.assertIn("script-src 'self'", r[1]['content-security-policy'])
+    def test_drop_target_post_only_and_sec_fetch_site(self):
+        r_get = self.request('/api/drop-target?x=0.5&y=0.5')
+        self.assertEqual(r_get[0], 405)
+        self.assertIn('POST', r_get[1].get('allow', ''))
+        r_post_qs = self.post('/api/drop-target?x=0.5&y=0.5', b'')
+        self.assertEqual(r_post_qs[0], 200)
+        self.assertEqual(self.request('/api/status', headers={'Sec-Fetch-Site': 'cross-site'})[0], 403)
+        self.assertEqual(self.request('/api/status', headers={'Sec-Fetch-Site': 'cross-origin'})[0], 403)
     def test_loopback_security(self):
         for h in [{'Tailscale-Funnel-Request':'true'}, {'Host':'unknown.test'}, {'X-Forwarded-For':'100.64.0.9'}, {'Host':'unknown.test','X-Forwarded-For':'100.64.0.9'}]:
             self.assertEqual(self.request(headers=h)[0], 403)
@@ -266,22 +307,42 @@ class HTTPContract(unittest.TestCase):
             c.send('GET / HTTP/1.1\r\n\r\n'); self.assertEqual(c.response()[0], 403)
     def test_direct_bootstrap_cookie_and_auth(self):
         p, token = self.enable(); origin = f'http://127.0.0.1:{p}'
+        # DNS rebinding Host rejected
+        self.assertEqual(self.request('/', headers={'Host': f'evil.example:{p}'}, port=p)[0], 403)
+        # /?token=<valid> returns 302 redirect to / with opaque 256-bit cookie & no-referrer
         r = self.request('/?token='+token+'&other=value', port=p)
-        self.assertEqual(r[0], 200); self.assertIn('text/html', r[1]['content-type'])
-        for text in ['tr_direct='+token, 'HttpOnly', 'SameSite=Lax', 'Path=/']: self.assertIn(text,r[1]['set-cookie'])
+        self.assertEqual(r[0], 302)
+        self.assertEqual(r[1]['location'], '/')
+        self.assertEqual(r[1]['cache-control'], 'no-store')
+        self.assertEqual(r[1]['referrer-policy'], 'no-referrer')
+        for text in ['HttpOnly', 'SameSite=Lax', 'Path=/']: self.assertIn(text, r[1]['set-cookie'])
+        sid = self.parse_cookie(r[1]['set-cookie'])
+        self.assertEqual(len(sid), 64)
+        self.assertNotEqual(sid, token)
+        # Non-root ?token=<valid> redirect also carries Referrer-Policy: no-referrer
+        r_sub = self.request('/display/1?token='+token, port=p)
+        self.assertEqual(r_sub[0], 302)
+        self.assertEqual(r_sub[1]['location'], '/display/1')
+        self.assertEqual(r_sub[1]['referrer-policy'], 'no-referrer')
+        # Raw passcode is rejected when stuffed directly into tr_direct cookie
+        self.assertEqual(self.request('/api/status', headers={'Cookie':'tr_direct='+token}, port=p)[0], 401)
         self.assertEqual(self.request('/api/status', port=p)[0],401)
-        r = self.request('/api/status', headers={'Cookie':'other=a; tr_direct='+token,'X-Forwarded-For':'203.0.113.5'},port=p)
+        r = self.request('/api/status', headers={'Cookie':'other=a; tr_direct='+sid,'X-Forwarded-For':'203.0.113.5'},port=p)
         self.assertEqual(r[0],200); self.assertFalse(json.loads(r[2])['localSettings'])
+        self.assertEqual(self.request('/api/status', headers={'Cookie':'tr_direct='+sid, 'Sec-Fetch-Site':'cross-site'}, port=p)[0], 403)
         for path in ['/api/direct','/api/settings','/api/peers']:
             self.assertEqual(self.request(path,port=p)[0],403)
-            self.assertEqual(self.request(path,headers={'Cookie':'tr_direct='+token},port=p)[0],403)
+            self.assertEqual(self.request(path,headers={'Cookie':'tr_direct='+sid},port=p)[0],403)
         for path in ['/api/direct','/api/settings']:
-            self.assertEqual(self.post(path,b'{}',headers={'Cookie':'tr_direct='+token,'Origin':origin},port=p)[0],403)
+            self.assertEqual(self.post(path,b'{}',headers={'Cookie':'tr_direct='+sid,'Origin':origin},port=p)[0],403)
         self.assertEqual(self.request(headers={'Tailscale-Funnel-Request':'true'},port=p)[0],403)
         r = self.post('/api/auth',json.dumps({'token':token}).encode(),headers={'Origin':origin},port=p)
-        self.assertEqual(r[0],200); self.assertIn('tr_direct='+token,r[1]['set-cookie'])
+        self.assertEqual(r[0],200)
+        sid2 = self.parse_cookie(r[1]['set-cookie'])
+        self.assertEqual(len(sid2), 64); self.assertNotEqual(sid2, token)
     def test_direct_file_auth_origin(self):
-        p, token = self.enable(); cookie = {'Cookie':'tr_direct='+token}; origin=f'http://127.0.0.1:{p}'
+        p, token = self.enable(); sid = self.direct_login(p, token)
+        cookie = {'Cookie':'tr_direct='+sid}; origin=f'http://127.0.0.1:{p}'
         b=payload(32768); (self.files/'文件 café.png').write_bytes(b)
         for path, method in [('/api/files/upload','POST'),('/api/files/download?token=known','GET')]:
             r=self.request(path,method,{'Origin':origin},port=p); self.assertEqual(r[0],401); self.assertTrue(json.loads(r[2])['authRequired'])
@@ -291,25 +352,30 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.request('/api/files/download?token=known',headers=cookie,port=p)[2],b)
     def test_direct_wrong_empty_rotated_cookie(self):
         p,token=self.enable()
-        for t in ['wrong','']: self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+t},port=p)[0],401)
+        sid = self.direct_login(p, token)
+        for t in ['wrong','',token]: self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+t},port=p)[0],401)
         next_token=self.direct(p,rotateToken=True)['token']; self.assertNotEqual(token,next_token)
-        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p)[0],401)
-        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+next_token},port=p)[0],200)
+        # Old opaque session cookie is invalidated on token rotation
+        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+sid},port=p)[0],401)
+        next_sid = self.direct_login(p, next_token)
+        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+next_sid},port=p)[0],200)
     def test_direct_rate_limit_peer_ip(self):
         p,token=self.enable()
+        sid = self.direct_login(p, token)
         for i in range(6):
             r=self.post('/api/auth',b'{"token":"wrong"}',headers={'Origin':f'http://127.0.0.1:{p}','X-Forwarded-For':f'203.0.113.{i}'},port=p)
             self.assertEqual(r[0],401 if i<5 else 429); self.assertTrue(json.loads(r[2])['authRequired'])
-        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=p)[0],429)
+        self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+sid},port=p)[0],429)
     def test_direct_hot_swap_rollback_disable(self):
-        p,token=self.enable(); q=unused_port(); self.direct(q)
+        p,token=self.enable(); sid = self.direct_login(p, token)
+        q=unused_port(); self.direct(q)
         self.wait(lambda:self.request(port=q)[0]==200)
         with self.assertRaises(OSError): socket.create_connection(('127.0.0.1',p),timeout=1)
         with socket.socket() as held:
             held.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             held.bind(('0.0.0.0',0)); held.listen(); occupied=held.getsockname()[1]
             r=self.post('/api/direct',json.dumps({'enabled':True,'port':occupied,'rotateToken':True}).encode()); self.assertEqual(r[0],500)
-            self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+token},port=q)[0],200)
+            self.assertEqual(self.request('/api/status',headers={'Cookie':'tr_direct='+sid},port=q)[0],200)
         self.direct(enabled=False)
         with self.assertRaises(OSError): socket.create_connection(('127.0.0.1',q),timeout=1)
         self.assertEqual(self.request()[0],200)
@@ -320,6 +386,11 @@ class HTTPContract(unittest.TestCase):
             with Wire(self.port) as c:
                 c.send(self.header(path,'POST',{'Origin':self.origin,'Content-Length':str(limit+1)}))
                 self.assertEqual(c.response()[0],413)
+        # Upload Content-Length > 4 GiB is rejected immediately with 413 without creating a file.
+        with Wire(self.port) as c:
+            c.send(self.header('/api/files/upload','POST',{'Origin':self.origin,'X-Filename':'huge.bin','Content-Length':str(4*1024*1024*1024+1)}))
+            self.assert_rejected(c, 413)
+        self.assertFalse((self.files / 'huge.bin').exists())
     def test_chunked_api_and_malformed_auth_json(self):
         p,token=self.enable()
         for path,port,origin in [('/api/offer',self.port,self.origin),('/api/auth',p,f'http://127.0.0.1:{p}')]:
@@ -352,9 +423,10 @@ class HTTPContract(unittest.TestCase):
                 self.assert_rejected(c, status)
     def test_expect_rejection_without_body(self):
         port, token = self.enable()
+        sid = self.direct_login(port, token)
         for path, headers, status in [
             ('/api/files/upload', {}, 401),
-            ('/api/files/upload', {'Cookie':'tr_direct='+token, 'Origin':'http://wrong.test'}, 403),
+            ('/api/files/upload', {'Cookie':'tr_direct='+sid, 'Origin':'http://wrong.test'}, 403),
             ('/api/auth', {'Origin':f'http://127.0.0.1:{port}', 'Content-Length':str(512*1024+1)}, 413),
         ]:
             with self.subTest(status=status), Wire(port) as c:
@@ -395,6 +467,14 @@ class HTTPContract(unittest.TestCase):
             self.assertEqual(c.response()[0], 200)
             self.assertEqual(c.response()[2], self.index)
             self.assertEqual((self.files/'extended.bin').read_bytes(), b'abc')
+    def test_excessive_chunked_trailers_rejected(self):
+        with Wire(self.port) as c:
+            h = self.header('/api/files/upload', 'POST', {'Origin':self.origin,'Transfer-Encoding':'chunked',
+                            'X-Filename':'trailers.bin'})
+            trailers = b''.join(f'X-T-{i}: v\r\n'.encode() for i in range(70))
+            c.send(h + b'3\r\nabc\r\n0\r\n' + trailers + b'\r\n')
+            self.assertEqual(c.response()[0], 500)
+        self.wait(lambda: not (self.files / 'trailers.bin').exists())
     def test_direct_api_body_limit_and_origin(self):
         p,token=self.enable(); origin=f'http://127.0.0.1:{p}'
         for h in [{},{'Origin':'http://wrong.test'}]:

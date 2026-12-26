@@ -18,6 +18,7 @@ endfunction()
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(TAILREMOTE_ALLOW_UNSIGNED_DEV "Allow unsigned payloads in local developer builds (never enable for releases)" OFF)
 if(MSVC)
   foreach(_flag_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
     string(REGEX REPLACE "(^| )[/-]EH[ascr-]+" "" ${_flag_var} "${${_flag_var}}")
@@ -27,6 +28,8 @@ if(MSVC)
   endforeach()
   set(_tv_is_mixed_target "$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,media>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,rtc>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,tailrtc>>")
   set(_tv_is_setup_target "$<STREQUAL:$<TARGET_PROPERTY:NAME>,TailRemote.Setup>")
+  # CRT-less /NODEFAULTLIB executables cannot link CRT CFG helpers (__guard_dispatch_icall_fptr) or /GS cookies.
+  set(_tv_is_crtless_target "$<OR:$<STREQUAL:$<TARGET_PROPERTY:NAME>,TailRemote.Setup>,$<STREQUAL:$<TARGET_PROPERTY:NAME>,tailremote-cli>>")
   add_compile_options(
     $<$<CONFIG:Release>:/O1>
     $<$<AND:$<CONFIG:Release>,$<NOT:${_tv_is_mixed_target}>>:/Ob0>
@@ -34,6 +37,7 @@ if(MSVC)
     $<$<CONFIG:Release>:/Gw>
     $<$<AND:$<CONFIG:Release>,$<NOT:${_tv_is_setup_target}>>:/GL>
     $<$<CONFIG:Release>:/Zc:inline>
+    $<$<NOT:${_tv_is_crtless_target}>:/guard:cf>
     $<$<COMPILE_LANGUAGE:CXX>:/GR->
     $<$<COMPILE_LANGUAGE:CXX>:/EHs-c->
   )
@@ -43,6 +47,10 @@ if(MSVC)
     $<$<COMPILE_LANGUAGE:CXX>:_HAS_EXCEPTIONS=0>
   )
   add_link_options(
+    /DEPENDENTLOADFLAG:0x800
+    /DYNAMICBASE
+    /NXCOMPAT
+    $<$<NOT:${_tv_is_crtless_target}>:/GUARD:CF>
     $<$<CONFIG:Release>:/OPT:REF>
     $<$<CONFIG:Release>:/OPT:ICF=10>
     $<$<AND:$<CONFIG:Release>,$<NOT:${_tv_is_setup_target}>>:/LTCG>
@@ -52,6 +60,12 @@ if(MSVC)
     $<$<CONFIG:Release>:/Brepro>
     $<$<CONFIG:Release>:/NOCOFFGRPINFO>
   )
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_link_options(/HIGHENTROPYVA)
+    if(NOT CMAKE_GENERATOR_PLATFORM MATCHES "^(ARM|ARM64)" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM|arm)")
+      add_link_options(/CETCOMPAT)
+    endif()
+  endif()
   set(CMAKE_STATIC_LINKER_FLAGS_RELEASE "${CMAKE_STATIC_LINKER_FLAGS_RELEASE} /LTCG")
 endif()
 
@@ -154,7 +168,11 @@ add_library(host STATIC
   host/VirtualDisplay.cpp
   host/VirtualDisplayPackage.cpp
 )
-target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof)
+target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof userenv)
+target_compile_definitions(host PUBLIC
+  $<$<AND:$<CONFIG:Release>,$<NOT:$<BOOL:${TAILREMOTE_ALLOW_UNSIGNED_DEV}>>>:TAILREMOTE_RELEASE_BUILD=1>
+  $<$<BOOL:${TAILREMOTE_ALLOW_UNSIGNED_DEV}>:TAILREMOTE_ALLOW_UNSIGNED_DEV=1>
+)
 
 add_executable(TailRemote WIN32
   host/Main.cpp
@@ -182,6 +200,8 @@ tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
 target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore userenv)
 
+# CRT-less CLI shim (/NODEFAULTLIB): /GS- is required because __security_cookie/__security_check_cookie
+# are provided by the CRT; static imports are restricted to KnownDLL kernel32.dll only.
 add_executable(tailremote-cli host/cli/CliMain.c)
 tv_add_version_rc(tailremote-cli "TailRemote CLI" "tailremote" "tailremote.com")
 target_compile_definitions(tailremote-cli PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
@@ -195,11 +215,17 @@ add_custom_target(sync_web ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/../web" "$<TARGET_FILE_DIR:TailRemote>/Web")
 
+# CRT-less setup bootstrapper (/NODEFAULTLIB): /GS- is required because __security_cookie is in CRT.
+# Static imports are limited to KnownDLLs (kernel32, user32) while _load_config_used + /DEPENDENTLOADFLAG:0x800
+# and startup SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) block DLL sideloading.
 add_executable(TailRemote.Setup WIN32 Packaging/Icon.rc installer/SetupBootstrap.c installer/LzmaBcj.c installer/TarUnpack.c installer/app.manifest)
 tv_add_version_rc(TailRemote.Setup "TailRemote Setup" "TailRemote.Setup" "TailRemote-Setup.exe")
 target_compile_options(TailRemote.Setup PRIVATE /O1 /GS- /utf-8)
 target_compile_definitions(TailRemote.Setup PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_link_options(TailRemote.Setup PRIVATE /NODEFAULTLIB /ENTRY:wWinMainCRTStartup /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF=10 /INCREMENTAL:NO)
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  target_link_options(TailRemote.Setup PRIVATE /INCLUDE:_load_config_used)
+endif()
 target_link_libraries(TailRemote.Setup PRIVATE kernel32 user32)
 
 option(TAILREMOTE_HTTP_TESTS "Build isolated raw TCP HTTP contract fixture" OFF)

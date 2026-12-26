@@ -74,21 +74,29 @@ public:
     void mount(const std::wstring& path);
     int bind_to_any_port(const char* address) { return bind(address, 0); }
     bool bind_to_port(const char* address, int port) { return bind(address, port) > 0; }
+    uint16_t boundPort() const { return boundPort_.load(std::memory_order_acquire); }
+    void set_max_connections_per_ip(size_t limit) {
+        std::lock_guard lock(mutex);
+        maxPerIp_ = limit;
+    }
     void listen_after_bind();
     void stop();
 private:
     struct Route { std::string method, path; Handler handler; StreamHandler stream; };
     int bind(const char*, int);
-    void serve(SOCKET, std::string, int);
+    void serve(SOCKET, std::string, int, ULONGLONG acceptedAt);
     bool staticFile(const std::string&, Response&) const;
     std::wstring root;
     std::vector<Route> routes;
     PreRoute pre;
     bool wsaOk_ = false;
     SOCKET listener = INVALID_SOCKET;
+    std::atomic<uint16_t> boundPort_{0};
     std::atomic<bool> stopping_{false};
     std::mutex mutex;
     std::condition_variable done;
     std::vector<SOCKET> workers;
+    tv::FlatMap<std::string, size_t> peerCounts;
+    size_t maxPerIp_ = 16;
 };
 } // namespace tv::http

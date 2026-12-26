@@ -266,7 +266,8 @@ void Session::syncAudioLocked(bool wantAudio) {
 bool Session::answer(const std::string& offer, const std::vector<std::string>& hostIps, bool audio,
                      std::string& sdpOut, std::string& errOut,
                      const std::string& codec, const std::string& preferredCodec, bool direct,
-                     int hevcLevel, int maxWidth, int maxHeight, bool hdr) {
+                     int hevcLevel, int maxWidth, int maxHeight, bool hdr,
+                     const std::string& allowedPeerIp) {
     std::lock_guard lock(negotiation_);
     if (!transport_) {
         errOut = "Session is closed";
@@ -328,6 +329,7 @@ bool Session::answer(const std::string& offer, const std::vector<std::string>& h
         tailrtc_set_prefer_h265_main10(transport_, wantMain10 ? 1 : 0);
         const bool tailscaleOnly = !direct && !allLoopback;
         tailrtc_set_tailscale_only(transport_, tailscaleOnly ? 1 : 0);
+        tailrtc_set_allowed_peer_ip(transport_, (tailscaleOnly && !allowedPeerIp.empty()) ? allowedPeerIp.c_str() : nullptr);
         tailrtc_set_bitrate_limits(transport_, 300000u, static_cast<uint32_t>(std::max(300000, maxBitrate_)));
 
         int rc = tailrtc_handle_offer(transport_, offer.c_str(), ipPtrs, ipCount,

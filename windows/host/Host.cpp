@@ -31,8 +31,9 @@ JsonDoc parseBody(const std::string& text) {
     return JsonDoc::parse(text);
 }
 void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest) {
-    server.Get("/api/peers", [&state, onLocalRequest = std::move(onLocalRequest)](const Req& r, Res& res) {
-        if (onLocalRequest && state.local && state.local(r)) onLocalRequest();
+    auto handlePeers = [&state, onLocalRequest = std::move(onLocalRequest)](const Req& r, Res& res) {
+        const bool isLocal = state.local && state.local(r);
+        if (onLocalRequest && isLocal) onLocalRequest();
         std::vector<TailnetPeer> peers;
         bool online = false;
         {
@@ -67,9 +68,13 @@ void registerPeersRoute(http::Server& server, HostState& state, std::function<vo
         };
         if (!online) return writePeers({}, true);
 
-        const bool refresh = r.has_param("refresh") && r.get_param_value("refresh") == "1";
+        const bool refresh = (r.method == "POST")
+            ? (!r.has_param("refresh") || r.get_param_value("refresh") != "0")
+            : (isLocal && r.has_param("refresh") && r.get_param_value("refresh") == "1");
         writePeers(state.peerCache.get(peers, refresh), true);
-    });
+    };
+    server.Get("/api/peers", handlePeers);
+    server.Post("/api/peers", handlePeers);
 }
 } // namespace host_detail
 using namespace host_detail;
@@ -118,6 +123,8 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         if (errOut) *errOut = "Winsock initialization failed";
         return false;
     }
+    // Loopback listener receives all Tailscale Serve proxied peers over 127.0.0.1.
+    server.set_max_connections_per_ip(64);
     std::mutex directServerMutex;
     uint16_t boundDirectPort = 0;
     std::atomic_bool directBindPending{false};
@@ -151,6 +158,10 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             authority = net.authority;
             directOn = directCfg.enabled;
         }
+        if (!directOn) {
+            directMdns.stop();
+            return;
+        }
         if (!authority.empty()) {
             uint16_t servePort = 7443;
             if (auto colon = authority.rfind(':'); colon != std::string::npos) {
@@ -160,7 +171,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             directMdns.start(deviceName(), {}, servePort, {}, "https://" + authority);
             return;
         }
-        if (directOn && directServer && boundDirectPort > 0) {
+        if (directServer && boundDirectPort > 0) {
             auto ifaces = listDirectInterfaces();
             std::string hostIP = ifaces.empty() ? std::string{} : ifaces.front().address;
             directMdns.start(deviceName(), hostIP, boundDirectPort, "http");
@@ -321,6 +332,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                 directCfg = next;
                 if (appliedOut) *appliedOut = true;
                 authFailures.clear();
+                state.directSessions.clear();
                 if (!directFirewallSynced && persist) {
                     directError = "Could not update Windows Firewall rule";
                     if (applyErr) *applyErr = directError;
@@ -339,9 +351,11 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             }
             {
                 std::lock_guard lock(mutex);
+                const bool tokenChanged = (next.token != directCfg.token);
                 directCfg = next;
                 if (appliedOut) *appliedOut = true;
                 authFailures.clear();
+                if (tokenChanged) state.directSessions.clear();
                 if (!directFirewallSynced && persist) {
                     directError = "Could not update Windows Firewall rule for port " + std::to_string(next.port);
                     if (applyErr) *applyErr = directError;
@@ -384,10 +398,12 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         std::thread nextThread([raw] { raw->listen_after_bind(); });
         {
             std::lock_guard lock(mutex);
+            const bool tokenChanged = (next.token != directCfg.token);
             directCfg = next;
             if (appliedOut) *appliedOut = true;
             directError.clear();
             authFailures.clear();
+            if (tokenChanged) state.directSessions.clear();
         }
         directServer = std::move(srv);
         boundDirectPort = next.port;

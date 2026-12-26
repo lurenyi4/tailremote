@@ -717,22 +717,28 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         res.set_content(std::move(png), "image/png");
         res.set_header("Cache-Control", "public, max-age=86400");
     });
-    auto serveIndexHtml = [&, web, isDirect, buildStatusDoc](const Req& r, Res& res) {
+    constexpr const char* kHtmlCsp =
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+    auto serveIndexHtml = [&, web, isDirect, buildStatusDoc, kHtmlCsp](const Req& r, Res& res) {
+        res.set_header("Content-Security-Policy", kHtmlCsp);
+        res.set_header("Referrer-Policy", "no-referrer");
         bool allowInline = !isDirect;
         if (isDirect) {
-            std::string tok;
-            { std::lock_guard lock(mutex); tok = directCfg.token; }
+            std::lock_guard lock(mutex);
             auto sc = res.headers.find("Set-Cookie");
             bool bootstrapped = (sc != res.headers.end() && sc->second.find("Max-Age=0") == std::string::npos);
-            allowInline = bootstrapped || isDirectCookieValid(r, tok);
+            allowInline = bootstrapped || isDirectSessionCookieValidLocked(r, state);
         }
         if (allowInline && r.method == "GET") {
             std::string html = readSmallFile(fs::join(web, L"index.html"));
-            auto pos = html.find("<script");
+            auto pos = html.find("</head>");
+            if (pos == std::string::npos) pos = html.find("<script");
             if (!html.empty() && pos != std::string::npos) {
                 auto statusDoc = buildStatusDoc(r);
                 std::string safeJson = escapeInlineJson(statusDoc.dump());
-                html.insert(pos, "<script>window.__trInitialStatus=" + safeJson + ";</script>");
+                html.insert(pos, "<script type=\"application/json\" id=\"tr-initial-status\">" + safeJson + "</script>");
                 res.set_header("Cache-Control", "no-store");
                 res.set_content(std::move(html), "text/html; charset=utf-8");
                 return;

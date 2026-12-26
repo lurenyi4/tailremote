@@ -453,12 +453,10 @@ bool sendPipeCommand(const std::wstring& command, std::string* response) {
 }
 
 bool writeSettingsXml(int monitorCount, int customWidth, int customHeight, std::string& error, int preferredHz) {
-    if (!fs::isDirectory(kConfigDir)) {
-        const std::wstring sddl = fs::buildVddConfigDirSddl(fs::activeInteractiveUserSidString());
-        if (!fs::ensureProtectedDirectory(kConfigDir, sddl.c_str())) {
-            error = "Could not update the virtual display settings.";
-            return false;
-        }
+    const std::wstring sddl = fs::buildVddConfigDirSddl(fs::activeInteractiveUserSidString());
+    if (!fs::ensureProtectedDirectory(kConfigDir, sddl.c_str())) {
+        error = "Could not update the virtual display settings.";
+        return false;
     }
 
     std::string xml;

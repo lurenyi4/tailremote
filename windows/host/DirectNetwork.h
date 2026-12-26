@@ -41,6 +41,11 @@ std::string resolveDirectHostIP(const std::string& hostHeader,
                                 const std::string& clientIP,
                                 const std::vector<DirectInterface>& active,
                                 const std::vector<DirectInterface>& linkLocal);
+bool isAllowedDirectHostHeader(std::string_view hostHeader,
+                               uint16_t boundPort,
+                               const std::vector<DirectInterface>& active,
+                               const std::vector<DirectInterface>& linkLocal);
+bool isAllowedDirectHostHeader(std::string_view hostHeader, uint16_t boundPort);
 std::string directBaseURL(const std::string& ip, uint16_t port);
 std::string directShareURL(const std::string& ip, uint16_t port, const std::string& token);
 std::string directQRURL(const std::string& ip, uint16_t port, const std::string& token);

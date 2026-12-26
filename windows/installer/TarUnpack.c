@@ -1,7 +1,9 @@
 #include "TarUnpack.h"
 
-#define TR_TAR_MAX_PATH_BYTES 4096u
-#define TR_TAR_MAX_WIDE_PATH  4096u
+#define TR_TAR_MAX_PATH_BYTES  4096u
+#define TR_TAR_MAX_WIDE_PATH   4096u
+#define TR_TAR_MAX_ENTRIES     4096u
+#define TR_TAR_MAX_TOTAL_BYTES (256u * 1024u * 1024u)
 
 typedef struct TrTarScratch {
     char paxPath[TR_TAR_MAX_PATH_BYTES + 1u];
@@ -35,7 +37,7 @@ static int wide_cat_checked(wchar_t *dst, size_t cap, const wchar_t *src) {
     return 1;
 }
 
-static int parse_tar_num(const uint8_t *field, size_t len, uint64_t *out) {
+static int parse_tar_num(const uint8_t *field, size_t len, uint64_t *out, int requireDigit) {
     if (len > 0 && (field[0] & 0x80u) != 0) {
         if ((field[0] & 0x40u) != 0) return 0;
         uint64_t v = (uint64_t)(field[0] & 0x7Fu);
@@ -49,15 +51,33 @@ static int parse_tar_num(const uint8_t *field, size_t len, uint64_t *out) {
     uint64_t v = 0;
     size_t i = 0;
     while (i < len && (field[i] == ' ' || field[i] == 0)) ++i;
+    int sawDigit = 0;
     for (; i < len; ++i) {
         uint8_t c = field[i];
-        if (c == ' ' || c == 0) break;
+        if (c == ' ' || c == 0) {
+            for (size_t j = i + 1u; j < len; ++j) {
+                if (field[j] != ' ' && field[j] != 0) return 0;
+            }
+            break;
+        }
         if (c < '0' || c > '7') return 0;
+        sawDigit = 1;
         if (v > (UINT64_MAX >> 3)) return 0;
         v = (v << 3) | (uint64_t)(c - '0');
     }
+    if (requireDigit && !sawDigit) return 0;
     *out = v;
     return 1;
+}
+
+static int verify_tar_header_checksum(const uint8_t *hdr) {
+    uint64_t stored = 0;
+    if (!parse_tar_num(hdr + 148, 8, &stored, 1)) return 0;
+    uint64_t unsignedSum = 0;
+    for (int i = 0; i < 512; ++i) {
+        unsignedSum += (i >= 148 && i < 156) ? (uint64_t)' ' : (uint64_t)hdr[i];
+    }
+    return stored == unsignedSum;
 }
 
 static int is_reserved_dos_name(const wchar_t *seg, int len) {
@@ -68,6 +88,7 @@ static int is_reserved_dos_name(const wchar_t *seg, int len) {
             break;
         }
     }
+    while (baseLen > 0 && seg[baseLen - 1] == L' ') --baseLen;
     if (baseLen < 3 || baseLen > 4) return 0;
     wchar_t up[4];
     for (int i = 0; i < baseLen; ++i) {
@@ -81,7 +102,7 @@ static int is_reserved_dos_name(const wchar_t *seg, int len) {
             (up[0] == L'N' && up[1] == L'U' && up[2] == L'L')) {
             return 1;
         }
-    } else if (baseLen == 4 && up[3] >= L'1' && up[3] <= L'9') {
+    } else if (baseLen == 4 && up[3] >= L'0' && up[3] <= L'9') {
         if ((up[0] == L'C' && up[1] == L'O' && up[2] == L'M') ||
             (up[0] == L'L' && up[1] == L'P' && up[2] == L'T')) {
             return 1;
@@ -110,7 +131,7 @@ static int sanitize_rel_utf8(const char *raw, size_t rawLen, wchar_t *wideBuf, s
         int start = i;
         while (i < wn && wideBuf[i] != L'/' && wideBuf[i] != L'\\') {
             wchar_t c = wideBuf[i];
-            if (c == 0 || c < 0x20 || c == L':' || c == L'<' || c == L'>' ||
+            if (c == 0 || c < 0x20 || c == 0x7F || c == L':' || c == L'<' || c == L'>' ||
                 c == L'"' || c == L'|' || c == L'?' || c == L'*') {
                 return 0;
             }
@@ -132,12 +153,73 @@ static int sanitize_rel_utf8(const char *raw, size_t rawLen, wchar_t *wideBuf, s
     return dst > 0 ? 1 : 0;
 }
 
+static int verify_real_dir_no_reparse(const wchar_t *path, DWORD *winErrOut) {
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (winErrOut) *winErrOut = GetLastError();
+        return 0;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    info.dwFileAttributes = 0;
+    BOOL got = GetFileInformationByHandle(h, &info);
+    DWORD err = got ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!got ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if (winErrOut) *winErrOut = err ? err : ERROR_ACCESS_DENIED;
+        return 0;
+    }
+    return 1;
+}
+
+static int verify_stage_and_ancestors_no_reparse(const wchar_t *stageDir, wchar_t *buf, size_t cap,
+                                                 DWORD *winErrOut) {
+    size_t len = wide_len(stageDir);
+    if (len == 0 || len >= cap) {
+        if (winErrOut) *winErrOut = ERROR_INVALID_PARAMETER;
+        return 0;
+    }
+    for (size_t i = 0; i <= len; ++i) buf[i] = stageDir[i];
+
+    size_t minLen = 0;
+    if (len >= 3 &&
+        ((buf[0] >= L'A' && buf[0] <= L'Z') || (buf[0] >= L'a' && buf[0] <= L'z')) &&
+        buf[1] == L':' && (buf[2] == L'\\' || buf[2] == L'/')) {
+        minLen = 3;
+    } else if (len >= 2 && (buf[0] == L'\\' || buf[0] == L'/') && (buf[1] == L'\\' || buf[1] == L'/')) {
+        /* Reject UNC or device paths for tar extraction staging */
+        if (winErrOut) *winErrOut = ERROR_ACCESS_DENIED;
+        return 0;
+    }
+
+    while (len > minLen && (buf[len - 1u] == L'\\' || buf[len - 1u] == L'/')) {
+        buf[--len] = 0;
+    }
+    if (!verify_real_dir_no_reparse(buf, winErrOut)) return 0;
+
+    while (len > minLen) {
+        size_t pos = len;
+        while (pos > minLen && buf[pos - 1u] != L'\\' && buf[pos - 1u] != L'/') --pos;
+        while (pos > minLen && (buf[pos - 1u] == L'\\' || buf[pos - 1u] == L'/')) --pos;
+        if (pos <= minLen) break;
+        buf[pos] = 0;
+        len = pos;
+        if (!verify_real_dir_no_reparse(buf, winErrOut)) return 0;
+    }
+    return 1;
+}
+
 static int ensure_dir_single(const wchar_t *path, DWORD *winErrOut) {
-    if (CreateDirectoryW(path, NULL)) return 1;
+    if (CreateDirectoryW(path, NULL)) {
+        return verify_real_dir_no_reparse(path, winErrOut);
+    }
     DWORD err = GetLastError();
     if (err == ERROR_ALREADY_EXISTS) {
-        DWORD attr = GetFileAttributesW(path);
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return 1;
+        return verify_real_dir_no_reparse(path, winErrOut);
     }
     if (winErrOut) *winErrOut = err;
     return 0;
@@ -159,12 +241,17 @@ static int ensure_parent_dirs(wchar_t *path, size_t startOffset, DWORD *winErrOu
 
 int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir, DWORD *winErrOut) {
     if (winErrOut) *winErrOut = 0;
-    if (!data || !stageDir || !stageDir[0]) return 0;
+    if (!data || size < 512u || !stageDir || !stageDir[0]) return 0;
 
     HANDLE heap = GetProcessHeap();
     TrTarScratch *sc = (TrTarScratch *)HeapAlloc(heap, HEAP_ZERO_MEMORY, sizeof(TrTarScratch));
     if (!sc) {
         if (winErrOut) *winErrOut = ERROR_OUTOFMEMORY;
+        return 0;
+    }
+
+    if (!verify_stage_and_ancestors_no_reparse(stageDir, sc->fullPath, TR_TAR_MAX_WIDE_PATH, winErrOut)) {
+        HeapFree(heap, 0, sc);
         return 0;
     }
 
@@ -177,6 +264,9 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
     int hasPaxSize = 0;
     uint64_t paxSize = 0;
     size_t gnuNameLen = 0;
+    size_t entryCount = 0;
+    size_t extractedFiles = 0;
+    uint64_t totalExtractedBytes = 0;
     int ok = 1;
 
     while (off + 512u <= size) {
@@ -190,8 +280,18 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
         }
         if (allZero) break;
 
+        if (++entryCount > TR_TAR_MAX_ENTRIES) {
+            ok = 0;
+            break;
+        }
+
+        if (!verify_tar_header_checksum(hdr)) {
+            ok = 0;
+            break;
+        }
+
         uint64_t entryLen = 0;
-        if (!parse_tar_num(hdr + 124, 12, &entryLen) || entryLen > UINT64_MAX - 511u) {
+        if (!parse_tar_num(hdr + 124, 12, &entryLen, 0) || entryLen > UINT64_MAX - 511u) {
             ok = 0;
             break;
         }
@@ -205,6 +305,10 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
         size_t nextOff = dataOff + (size_t)padded;
 
         if (type == 'L') {
+            if (gnuNameLen > 0) {
+                ok = 0;
+                break;
+            }
             size_t n = (size_t)entryLen;
             while (n > 0 && data[dataOff + n - 1u] == 0) --n;
             if (n == 0 || n > TR_TAR_MAX_PATH_BYTES) {
@@ -218,6 +322,10 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
             continue;
         }
         if (type == 'x') {
+            if (paxPathLen > 0 || hasPaxSize) {
+                ok = 0;
+                break;
+            }
             size_t p = 0;
             while (p < (size_t)entryLen) {
                 uint64_t recLen = 0;
@@ -248,15 +356,22 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
                     const char *k = (const char *)(data + dataOff + p);
                     const char *v = (const char *)(data + dataOff + eq + 1u);
                     if (klen == 4u && k[0] == 'p' && k[1] == 'a' && k[2] == 't' && k[3] == 'h') {
-                        if (vlen == 0 || vlen > TR_TAR_MAX_PATH_BYTES) {
+                        if (paxPathLen > 0 || vlen == 0 || vlen > TR_TAR_MAX_PATH_BYTES) {
                             ok = 0;
                             break;
                         }
+                        for (size_t j = 0; j < vlen; ++j) {
+                            if (v[j] == 0) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (!ok) break;
                         copy_bytes(sc->paxPath, v, vlen);
                         sc->paxPath[vlen] = 0;
                         paxPathLen = vlen;
                     } else if (klen == 4u && k[0] == 's' && k[1] == 'i' && k[2] == 'z' && k[3] == 'e') {
-                        if (vlen == 0) {
+                        if (hasPaxSize || vlen == 0) {
                             ok = 0;
                             break;
                         }
@@ -284,10 +399,6 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
             off = nextOff;
             continue;
         }
-        if (type == 'g') {
-            off = nextOff;
-            continue;
-        }
         if (type != '0' && type != 0 && type != '5') {
             ok = 0;
             break;
@@ -306,6 +417,16 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
             }
             nextOff = dataOff + (size_t)padded;
         }
+
+        if (type == '5' && entryLen != 0) {
+            ok = 0;
+            break;
+        }
+        if (entryLen > TR_TAR_MAX_TOTAL_BYTES - totalExtractedBytes) {
+            ok = 0;
+            break;
+        }
+        totalExtractedBytes += entryLen;
 
         size_t rawLen = 0;
         if (paxPathLen > 0) {
@@ -362,10 +483,21 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
                 ok = 0;
                 break;
             }
-            HANDLE f = CreateFileW(sc->fullPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, NULL);
+            /* CREATE_NEW + FILE_FLAG_OPEN_REPARSE_POINT prevents overwriting pre-planted files or following symlinks. */
+            HANDLE f = CreateFileW(sc->fullPath, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
             if (f == INVALID_HANDLE_VALUE) {
                 if (winErrOut) *winErrOut = GetLastError();
+                ok = 0;
+                break;
+            }
+            BY_HANDLE_FILE_INFORMATION fInfo;
+            fInfo.dwFileAttributes = 0;
+            if (!GetFileInformationByHandle(f, &fInfo) ||
+                (fInfo.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+                CloseHandle(f);
+                DeleteFileW(sc->fullPath);
+                if (winErrOut) *winErrOut = ERROR_ACCESS_DENIED;
                 ok = 0;
                 break;
             }
@@ -377,6 +509,7 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
                 if (!WriteFile(f, data + dataOff + writtenTotal, chunk, &written, NULL) || written != chunk) {
                     DWORD writeErr = GetLastError();
                     CloseHandle(f);
+                    DeleteFileW(sc->fullPath);
                     if (winErrOut) *winErrOut = writeErr ? writeErr : ERROR_WRITE_FAULT;
                     ok = 0;
                     break;
@@ -385,11 +518,12 @@ int TrTarExtractStrict(const uint8_t *data, size_t size, const wchar_t *stageDir
             }
             if (!ok) break;
             CloseHandle(f);
+            ++extractedFiles;
         }
         off = nextOff;
     }
 
-    if (ok && (paxPathLen > 0 || hasPaxSize || gnuNameLen > 0)) {
+    if (ok && (paxPathLen > 0 || hasPaxSize || gnuNameLen > 0 || extractedFiles == 0)) {
         ok = 0;
     }
 

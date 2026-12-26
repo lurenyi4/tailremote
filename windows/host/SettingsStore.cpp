@@ -1,4 +1,5 @@
 #include "SettingsStore.h"
+#include "ProtectedFs.h"
 #include "WinFs.h"
 #include <windows.h>
 #include <aclapi.h>
@@ -101,6 +102,7 @@ std::vector<BYTE> savedServiceUserSid() {
 }
 
 std::vector<BYTE> settingsAclUserSid(const std::wstring& path) {
+    if (path.empty() || fs::isPathOrAncestorReparsePoint(path)) return {};
     HANDLE file = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (file == INVALID_HANDLE_VALUE) return {};
@@ -109,18 +111,19 @@ std::vector<BYTE> settingsAclUserSid(const std::wstring& path) {
     PSECURITY_DESCRIPTOR sd = nullptr;
     const bool valid = GetFileInformationByHandle(file, &info) &&
         !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        fs::handleMatchesExpectedPath(file, path) &&
         GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
                         nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS;
     CloseHandle(file);
     struct SdGuard { PSECURITY_DESCRIPTOR p; ~SdGuard() { if (p) LocalFree(p); } } guard{sd};
     if (!valid || !dacl) return {};
-    constexpr DWORD modify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+    constexpr DWORD readExec = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
     for (DWORD i = 0; i < dacl->AceCount; ++i) {
         void* entry = nullptr;
         if (!GetAce(dacl, i, &entry)) return {};
         const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(entry);
         if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || (ace->Header.AceFlags & INHERIT_ONLY_ACE) ||
-            (ace->Mask & modify) != modify) continue;
+            (ace->Mask & readExec) != readExec) continue;
         PSID sid = const_cast<DWORD*>(&ace->SidStart);
         if (!IsValidSid(sid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
             IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) continue;
@@ -168,36 +171,46 @@ std::vector<BYTE> authorizedUserSidBytes() {
     return savedServiceUserSid();
 }
 
-std::wstring buildPrivateSddl(bool isDirectory, const std::vector<BYTE>& userSidBytes = authorizedUserSidBytes()) {
-    std::wstring sddl = isDirectory
-        ? L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-        : L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
-    const std::wstring userSid = userSidBytes.empty() ? L"" : sidToString(const_cast<BYTE*>(userSidBytes.data()));
-    if (!userSid.empty() && userSid != L"S-1-5-18") {
-        sddl += isDirectory
-            ? (L"(A;OICI;0x1301bf;;;" + userSid + L")")
-            : (L"(A;;0x1301bf;;;" + userSid + L")");
+bool isSafePrivateUserSidString(std::wstring_view sid) {
+    if (fs::isValidUserAccountSid(sid)) return true;
+    // Also accept Microsoft Entra ID / Azure AD user SIDs (S-1-12-1-...).
+    if (!sid.starts_with(L"S-1-12-1-") || sid.size() <= 9) return false;
+    for (size_t i = 9; i < sid.size(); ++i) {
+        const wchar_t c = sid[i];
+        if (!((c >= L'0' && c <= L'9') || c == L'-')) return false;
     }
-    return sddl;
+    return sid.back() != L'-';
+}
+
+std::wstring buildPrivateSddlBytes(bool isDirectory,
+                                   const std::vector<BYTE>& userSidBytes,
+                                   bool serviceMode) {
+    const std::wstring userSid = userSidBytes.empty() ? L"" : sidToString(const_cast<BYTE*>(userSidBytes.data()));
+    return buildPrivateSddl(isDirectory, userSid, serviceMode);
 }
 
 bool isPathReparsePoint(const std::wstring& path) {
-    const DWORD attrs = GetFileAttributesW(path.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    return fs::isPathOrAncestorReparsePoint(path);
+}
+
+bool isAdminOrSystemSid(PSID sid) {
+    if (!sid || !IsValidSid(sid)) return false;
+    return IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
 }
 
 bool isTrustedSid(PSID sid, const std::vector<BYTE>& authorizedUserSid) {
-    if (!sid || !IsValidSid(sid)) return false;
-    if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
+    if (isAdminOrSystemSid(sid)) {
         return true;
     }
-    if (!authorizedUserSid.empty() && EqualSid(sid, const_cast<BYTE*>(authorizedUserSid.data()))) {
+    if (sid && IsValidSid(sid) && !authorizedUserSid.empty() &&
+        EqualSid(sid, const_cast<BYTE*>(authorizedUserSid.data()))) {
         return true;
     }
     return false;
 }
 
-bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUserSid, bool checkRead = false) {
+bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUserSid,
+                          bool checkRead = false, bool requireAdminOnlyWrite = false) {
     PSID ownerSid = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -207,7 +220,7 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
     }
     struct SdGuard { PSECURITY_DESCRIPTOR p; ~SdGuard() { if (p) LocalFree(p); } } guard{sd};
 
-    if (!isTrustedSid(ownerSid, authorizedUserSid)) {
+    if (requireAdminOnlyWrite ? !isAdminOrSystemSid(ownerSid) : !isTrustedSid(ownerSid, authorizedUserSid)) {
         return false;
     }
     SECURITY_DESCRIPTOR_CONTROL control = 0;
@@ -223,18 +236,21 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
         return false;
     }
     constexpr DWORD kWriteMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
-                                 WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE | GENERIC_ALL;
+                                 FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | DELETE | GENERIC_WRITE | GENERIC_ALL;
     constexpr DWORD kReadMask = FILE_READ_DATA | FILE_LIST_DIRECTORY | FILE_READ_EA | FILE_READ_ATTRIBUTES |
                                 READ_CONTROL | GENERIC_READ | GENERIC_ALL;
-    const DWORD checkedMask = checkRead ? (kWriteMask | kReadMask) : kWriteMask;
     for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
         LPVOID acePtr = nullptr;
         if (!GetAce(dacl, i, &acePtr) || !acePtr) return false;
         const auto* hdr = static_cast<const ACE_HEADER*>(acePtr);
         if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE) {
             const auto* allow = static_cast<const ACCESS_ALLOWED_ACE*>(acePtr);
-            if ((allow->Mask & checkedMask) != 0) {
-                PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allow->SidStart));
+            PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allow->SidStart));
+            if ((allow->Mask & kWriteMask) != 0) {
+                if (requireAdminOnlyWrite ? !isAdminOrSystemSid(aceSid) : !isTrustedSid(aceSid, authorizedUserSid)) {
+                    return false;
+                }
+            } else if (checkRead && (allow->Mask & kReadMask) != 0) {
                 if (!isTrustedSid(aceSid, authorizedUserSid)) {
                     return false;
                 }
@@ -245,12 +261,29 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
 }
 
 bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead = false,
-                      const std::vector<BYTE>* userOverride = nullptr) {
-    if (path.empty()) return false;
+                      const std::vector<BYTE>* userOverride = nullptr,
+                      bool allowUserModify = false,
+                      HANDLE* pinnedHandleOut = nullptr,
+                      std::wstring* verifiedPathOut = nullptr) {
+    if (pinnedHandleOut) *pinnedHandleOut = INVALID_HANDLE_VALUE;
+    if (verifiedPathOut) verifiedPathOut->clear();
+    if (path.empty() || fs::isPathOrAncestorReparsePoint(path)) return false;
+
     const bool elevated = isRunningAsSystem() || isRunningAsAdmins();
+    const bool serviceReadOnlyUser = elevated && !allowUserModify;
+    if (elevated) {
+        fs::enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
+        fs::enableProcessPrivilege(SE_RESTORE_NAME);
+    }
+
     const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL);
     const DWORD desired = READ_CONTROL | WRITE_DAC | (elevated ? WRITE_OWNER : 0u);
-    HANDLE h = CreateFileW(path.c_str(), desired, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    // Omit FILE_SHARE_DELETE on directories so no concurrent caller can rename/swap the directory
+    // while we verify its path, apply SetSecurityInfo on the open handle, and write child files.
+    const DWORD shareMode = isDirectory
+        ? (FILE_SHARE_READ | FILE_SHARE_WRITE)
+        : (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    HANDLE h = CreateFileW(path.c_str(), desired, shareMode,
                            nullptr, OPEN_EXISTING, flags, nullptr);
     bool canModify = (h != INVALID_HANDLE_VALUE);
     if (!canModify) {
@@ -259,10 +292,16 @@ bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead
                         nullptr, OPEN_EXISTING, flags, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
     }
-    struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{h};
+    struct HandleGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~HandleGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } guard{h};
 
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    std::wstring verifiedPath;
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !fs::handleMatchesExpectedPath(h, path, &verifiedPath)) {
         return false;
     }
     const bool actualDir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -272,10 +311,18 @@ bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead
 
     const auto userSidBytes = userOverride ? *userOverride : authorizedUserSidBytes();
     if (!canModify) {
-        return verifyHandleSecurity(h, userSidBytes, checkRead);
+        if (!verifyHandleSecurity(h, userSidBytes, checkRead, serviceReadOnlyUser)) {
+            return false;
+        }
+        if (verifiedPathOut) *verifiedPathOut = std::move(verifiedPath);
+        if (pinnedHandleOut) {
+            *pinnedHandleOut = guard.h;
+            guard.h = INVALID_HANDLE_VALUE;
+        }
+        return true;
     }
 
-    const std::wstring sddl = buildPrivateSddl(isDirectory, userSidBytes);
+    const std::wstring sddl = buildPrivateSddlBytes(isDirectory, userSidBytes, serviceReadOnlyUser);
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
         return false;
@@ -304,12 +351,24 @@ bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead
     if (SetSecurityInfo(h, SE_FILE_OBJECT, secInfo, elevated ? adminsSid : nullptr, nullptr, dacl, nullptr) != ERROR_SUCCESS) {
         return false;
     }
-    return verifyHandleSecurity(h, userSidBytes, checkRead);
+    if (!fs::handleMatchesExpectedPath(h, path, &verifiedPath) || fs::isPathOrAncestorReparsePoint(path)) {
+        return false;
+    }
+    if (!verifyHandleSecurity(h, userSidBytes, checkRead, serviceReadOnlyUser)) {
+        return false;
+    }
+    if (verifiedPathOut) *verifiedPathOut = std::move(verifiedPath);
+    if (pinnedHandleOut) {
+        *pinnedHandleOut = guard.h;
+        guard.h = INVALID_HANDLE_VALUE;
+    }
+    return true;
 }
 
 bool createPrivateDirectory(const std::wstring& dir) {
-    if (dir.empty()) return false;
-    const std::wstring sddl = buildPrivateSddl(true);
+    if (dir.empty() || fs::isPathOrAncestorReparsePoint(dir)) return false;
+    const bool elevated = isRunningAsSystem() || isRunningAsAdmins();
+    const std::wstring sddl = buildPrivateSddlBytes(true, authorizedUserSidBytes(), elevated);
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
         return false;
@@ -321,24 +380,42 @@ bool createPrivateDirectory(const std::wstring& dir) {
     sa.lpSecurityDescriptor = sd;
     sa.bInheritHandle = FALSE;
     if (CreateDirectoryW(dir.c_str(), &sa) || GetLastError() == ERROR_ALREADY_EXISTS) {
-        return true;
+        return !fs::isPathOrAncestorReparsePoint(dir);
     }
     auto grandParent = fs::parentPath(dir);
     if (!grandParent.empty() && grandParent != dir) {
         bool created = false;
         fs::createDirectories(grandParent, &created);
     }
-    return CreateDirectoryW(dir.c_str(), &sa) || GetLastError() == ERROR_ALREADY_EXISTS;
+    return (CreateDirectoryW(dir.c_str(), &sa) || GetLastError() == ERROR_ALREADY_EXISTS) &&
+           !fs::isPathOrAncestorReparsePoint(dir);
 }
 
-bool ensurePrivateMachineDirAcl(const std::wstring& dir, const std::wstring& filePath, bool checkRead = false) {
-    if (!securePathHandle(dir, true, checkRead)) {
+bool ensurePrivateMachineDirAcl(const std::wstring& dir, const std::wstring& filePath,
+                                bool checkRead = false, HANDLE* pinnedDirOut = nullptr,
+                                std::wstring* verifiedDirOut = nullptr) {
+    HANDLE dirHandle = INVALID_HANDLE_VALUE;
+    std::wstring verifiedDir;
+    if (!securePathHandle(dir, true, checkRead, nullptr, false, &dirHandle, &verifiedDir)) {
         return false;
     }
-    if (!filePath.empty() && GetFileAttributesW(filePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (!securePathHandle(filePath, false, checkRead)) {
-            return false;
+    struct DirGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } dirGuard{dirHandle};
+
+    if (!filePath.empty()) {
+        const std::wstring targetPath = verifiedDir.empty() ? filePath : fs::join(verifiedDir, fs::filename(filePath));
+        if (GetFileAttributesW(targetPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!securePathHandle(targetPath, false, checkRead)) {
+                return false;
+            }
         }
+    }
+    if (verifiedDirOut) *verifiedDirOut = std::move(verifiedDir);
+    if (pinnedDirOut) {
+        *pinnedDirOut = dirGuard.h;
+        dirGuard.h = INVALID_HANDLE_VALUE;
     }
     return true;
 }
@@ -348,14 +425,15 @@ std::wstring resolveSettingsPath() {
 }
 
 std::string readFileBytes(const std::wstring& path) {
-    if (path.empty()) return {};
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    if (path.empty() || fs::isPathOrAncestorReparsePoint(path)) return {};
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (f == INVALID_HANDLE_VALUE) return {};
     struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{f};
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(f, &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        !fs::handleMatchesExpectedPath(f, path)) {
         return {};
     }
     LARGE_INTEGER sz{};
@@ -384,6 +462,21 @@ std::string readSettingsBytes(const std::wstring& primary) {
 }
 
 } // namespace
+
+std::wstring buildPrivateSddl(bool isDirectory, std::wstring_view userSid, bool serviceMode) {
+    std::wstring sddl = isDirectory
+        ? L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        : L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    if (!userSid.empty() && userSid != L"S-1-5-18" && isSafePrivateUserSidString(userSid)) {
+        const wchar_t* rights = serviceMode ? L"0x1200a9" : L"0x1301bf";
+        sddl += isDirectory ? L"(A;OICI;" : L"(A;;";
+        sddl += rights;
+        sddl += L";;;";
+        sddl += userSid;
+        sddl += L")";
+    }
+    return sddl;
+}
 
 bool preserveServiceUser() {
     std::lock_guard lock(gSettingsMutex);
@@ -417,10 +510,17 @@ bool restoreServiceUserAccess() {
     const auto dir = fs::parentPath(path);
     if (dir.empty()) return false;
     if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (!securePathHandle(dir, true, true, &sid)) return false;
-        for (const auto& file : {path, fs::join(dir, L"local.key")}) {
+        HANDLE pinnedDir = INVALID_HANDLE_VALUE;
+        std::wstring verifiedDir;
+        if (!securePathHandle(dir, true, true, &sid, true, &pinnedDir, &verifiedDir)) return false;
+        struct DirGuard {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        } dirGuard{pinnedDir};
+        const std::wstring baseDir = verifiedDir.empty() ? dir : verifiedDir;
+        for (const auto& file : {fs::join(baseDir, L"settings.json"), fs::join(baseDir, L"local.key")}) {
             if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES &&
-                !securePathHandle(file, false, true, &sid)) return false;
+                !securePathHandle(file, false, true, &sid, true)) return false;
         }
     }
     return RegDeleteKeyW(HKEY_LOCAL_MACHINE, kServiceUserKey) == ERROR_SUCCESS;
@@ -429,83 +529,44 @@ bool restoreServiceUserAccess() {
 JsonDoc read() {
     std::lock_guard lock(gSettingsMutex);
     auto path = resolveSettingsPath();
+    HANDLE pinnedDir = INVALID_HANDLE_VALUE;
+    std::wstring verifiedDir;
+    struct DirGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } dirGuard{INVALID_HANDLE_VALUE};
     if (!path.empty()) {
         auto parent = fs::parentPath(path);
         if (isPathReparsePoint(parent) || isPathReparsePoint(path)) {
             return JsonDoc::parse("{}");
         }
         if (GetFileAttributesW(parent.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            if (!ensurePrivateMachineDirAcl(parent, path)) {
+            if (!ensurePrivateMachineDirAcl(parent, path, false, &pinnedDir, &verifiedDir)) {
                 return JsonDoc::parse("{}");
             }
+            dirGuard.h = pinnedDir;
         }
     }
-    auto text = readSettingsBytes(path);
+    const std::wstring readPath = (!verifiedDir.empty() && !path.empty())
+        ? fs::join(verifiedDir, fs::filename(path))
+        : path;
+    auto text = readSettingsBytes(readPath);
     auto doc = JsonDoc::parse(text);
     if (doc.isObject()) return doc;
     return JsonDoc::parse("{}");
 }
 
-bool writeAtomicNoReparse(const std::wstring& path, std::string_view payload, const char* label, std::string* err) {
-    std::wstring tmp;
-    HANDLE f = INVALID_HANDLE_VALUE;
-    static std::atomic<uint64_t> tmpSeq{0};
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        const uint64_t seq = tmpSeq.fetch_add(1, std::memory_order_relaxed);
-        tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-              std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(seq) + L".tmp";
-        f = CreateFileW(
-            tmp.c_str(),
-            GENERIC_WRITE,
-            0,
-            nullptr,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr);
-        if (f != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_FILE_EXISTS) break;
+bool writeAtomicNoReparse(const std::wstring& path, std::string_view payload, const char* label,
+                          bool applyPrivateSecurity, std::string* err) {
+    const bool elevated = isRunningAsSystem() || isRunningAsAdmins();
+    std::wstring fileSddl;
+    if (applyPrivateSecurity) {
+        fileSddl = buildPrivateSddlBytes(false, authorizedUserSidBytes(), elevated);
     }
-    if (f == INVALID_HANDLE_VALUE) {
-        if (err) *err = std::string("Could not create temporary ") + label;
-        return false;
-    }
-    {
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(f, &info) ||
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-            CloseHandle(f);
-            fs::removePath(tmp);
-            if (err) *err = std::string("Invalid temporary ") + label;
-            return false;
-        }
-        size_t done = 0;
-        bool ok = true;
-        while (done < payload.size()) {
-            DWORD written = 0;
-            DWORD want = static_cast<DWORD>(std::min<size_t>(payload.size() - done, 1024u * 1024u));
-            if (!WriteFile(f, payload.data() + done, want, &written, nullptr) || written == 0) {
-                ok = false;
-                break;
-            }
-            done += written;
-        }
-        if (ok) {
-            FlushFileBuffers(f);
-        }
-        CloseHandle(f);
-        if (!ok) {
-            fs::removePath(tmp);
-            if (err) *err = std::string("Could not write ") + label;
-            return false;
-        }
-    }
-    if (isPathReparsePoint(path)) {
-        fs::removePath(tmp);
-        if (err) *err = std::string("Invalid ") + label + " path";
-        return false;
-    }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        fs::removePath(tmp);
+    if (!fs::writeFileAtomicExclusiveWithSecurity(
+            path, L"trtmp", payload.data(), payload.size(),
+            applyPrivateSecurity ? fileSddl.c_str() : nullptr,
+            applyPrivateSecurity && elevated)) {
         if (err) *err = std::string("Could not replace ") + label;
         return false;
     }
@@ -524,18 +585,26 @@ bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
         if (err) *err = "Invalid settings path";
         return false;
     }
-    if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path)) {
+    HANDLE pinnedDir = INVALID_HANDLE_VALUE;
+    std::wstring verifiedDir;
+    if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path, false, &pinnedDir, &verifiedDir)) {
         if (err) *err = "Could not secure settings directory";
         return false;
     }
-    auto doc = MutJsonDoc::parseObjectOrEmpty(readSettingsBytes(path));
+    struct DirGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } dirGuard{pinnedDir};
+
+    const std::wstring targetPath = verifiedDir.empty() ? path : fs::join(verifiedDir, fs::filename(path));
+    auto doc = MutJsonDoc::parseObjectOrEmpty(readSettingsBytes(targetPath));
     mutate(doc.root());
     std::string payload = doc.dump(true);
     payload.push_back('\n');
-    if (!writeAtomicNoReparse(path, payload, "settings file", err)) {
+    if (!writeAtomicNoReparse(targetPath, payload, "settings file", true, err)) {
         return false;
     }
-    if (!securePathHandle(path, false)) {
+    if (!securePathHandle(targetPath, false)) {
         if (err) *err = "Could not secure settings file";
         return false;
     }
@@ -589,11 +658,18 @@ bool writeLocalKey(std::string_view key, const std::wstring& pathOverride, std::
         if (err) *err = "Invalid local key path";
         return false;
     }
+    HANDLE pinnedDir = INVALID_HANDLE_VALUE;
+    std::wstring verifiedDir;
+    struct DirGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } dirGuard{INVALID_HANDLE_VALUE};
     if (useDefaultDir) {
-        if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path, true)) {
+        if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path, true, &pinnedDir, &verifiedDir)) {
             if (err) *err = "Could not secure local key directory";
             return false;
         }
+        dirGuard.h = pinnedDir;
     } else {
         bool created = false;
         fs::createDirectories(parent, &created);
@@ -603,12 +679,15 @@ bool writeLocalKey(std::string_view key, const std::wstring& pathOverride, std::
         }
     }
 
+    const std::wstring targetPath = (!verifiedDir.empty())
+        ? fs::join(verifiedDir, fs::filename(path))
+        : path;
     std::string payload(key);
     payload.push_back('\n');
-    if (!writeAtomicNoReparse(path, payload, "local key file", err)) {
+    if (!writeAtomicNoReparse(targetPath, payload, "local key file", useDefaultDir, err)) {
         return false;
     }
-    if (useDefaultDir && !securePathHandle(path, false, true)) {
+    if (useDefaultDir && !securePathHandle(targetPath, false, true)) {
         if (err) *err = "Could not secure local key file";
         return false;
     }
@@ -624,12 +703,22 @@ std::string readLocalKey(const std::wstring& pathOverride) {
     if (parent.empty() || isPathReparsePoint(parent) || isPathReparsePoint(path)) {
         return {};
     }
+    HANDLE pinnedDir = INVALID_HANDLE_VALUE;
+    std::wstring verifiedDir;
+    struct DirGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        ~DirGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    } dirGuard{INVALID_HANDLE_VALUE};
     if (useDefaultDir && GetFileAttributesW(parent.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        if (!ensurePrivateMachineDirAcl(parent, path, true)) {
+        if (!ensurePrivateMachineDirAcl(parent, path, true, &pinnedDir, &verifiedDir)) {
             return {};
         }
+        dirGuard.h = pinnedDir;
     }
-    std::string raw = readFileBytes(path);
+    const std::wstring readPath = (!verifiedDir.empty())
+        ? fs::join(verifiedDir, fs::filename(path))
+        : path;
+    std::string raw = readFileBytes(readPath);
     while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' ||
                             raw.back() == ' ' || raw.back() == '\t')) {
         raw.pop_back();
@@ -638,10 +727,29 @@ std::string readLocalKey(const std::wstring& pathOverride) {
 }
 
 void removeLocalKey(std::string_view expectedKey, const std::wstring& pathOverride) {
+    std::lock_guard lock(gSettingsMutex);
     const std::wstring path = pathOverride.empty() ? defaultLocalKeyPath() : pathOverride;
     if (path.empty() || isPathReparsePoint(path)) return;
+    HANDLE h = CreateFileW(path.c_str(), DELETE | FILE_READ_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{h};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        !fs::handleMatchesExpectedPath(h, path)) {
+        return;
+    }
     if (!expectedKey.empty()) {
-        const std::string current = readLocalKey(pathOverride);
+        char buf[128]{};
+        DWORD got = 0;
+        if (!ReadFile(h, buf, sizeof(buf), &got, nullptr)) return;
+        std::string current(buf, got);
+        while (!current.empty() && (current.back() == '\n' || current.back() == '\r' ||
+                                    current.back() == ' ' || current.back() == '\t')) {
+            current.pop_back();
+        }
         if (current.size() != expectedKey.size()) return;
         unsigned char diff = 0;
         for (size_t i = 0; i < current.size(); ++i) {
@@ -649,7 +757,8 @@ void removeLocalKey(std::string_view expectedKey, const std::wstring& pathOverri
         }
         if (diff != 0) return;
     }
-    DeleteFileW(path.c_str());
+    FILE_DISPOSITION_INFO disp{TRUE};
+    SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp));
 }
 
 bool refreshLocalKeyAcl(const std::wstring& pathOverride, bool onlyIfUserChanged) {
@@ -689,10 +798,13 @@ bool verifyLocalKeyAcl(const std::wstring& path, bool checkRead) {
     if (h == INVALID_HANDLE_VALUE) return false;
     struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{h};
     BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        !fs::handleMatchesExpectedPath(h, path)) {
         return false;
     }
-    return verifyHandleSecurity(h, authorizedUserSidBytes(), checkRead);
+    const bool elevated = isRunningAsSystem() || isRunningAsAdmins();
+    return verifyHandleSecurity(h, authorizedUserSidBytes(), checkRead, elevated);
 }
 
 } // namespace tv::settings

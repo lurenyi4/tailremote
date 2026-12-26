@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tv::updater {
@@ -87,8 +88,18 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
+// Reads FILEVERSION from a PE file's version resource (returns empty string if unavailable).
+std::string queryFileVersion(const std::wstring& filePath);
+
 // Reads FILEVERSION from the current executable's version resource (fallback "1.0.0").
 std::string currentVersion();
+
+// Strictly validates an update semver string ([0-9]+.[0-9]+.[0-9]+ with optional -[0-9A-Za-z.-]+, no path traversal).
+bool isValidUpdateVersion(std::string_view version);
+
+// Returns true iff the URL uses https:// on port 443 and an approved TailRemote/GitHub host.
+bool isApprovedUpdateUrl(std::string_view url);
+bool isApprovedUpdateUrlW(std::wstring_view url);
 
 // Compares two semver strings; returns true if remote > current.
 bool isNewerVersion(const std::string& remote, const std::string& current);
@@ -104,6 +115,9 @@ struct SignerIdentity {
     std::wstring commonName;
     std::wstring displayName;
 };
+
+// Returns true when Authenticode + publisher pinning must be enforced (fail-closed in release builds).
+bool requireAuthenticodeVerification();
 
 // Returns the raw WinVerifyTrust status for a file (ERROR_SUCCESS on valid signature).
 long verifyAuthenticodeSignature(const std::wstring& filePath);
@@ -123,12 +137,26 @@ bool isExecutablePayloadPath(const std::wstring& filePath);
 // Verifies WinVerifyTrust signature and publisher pinning for an update binary.
 bool verifyTrustedUpdateBinary(const std::wstring& filePath, const SignerIdentity& installedSelf);
 
+// Verifies that rootDir contains no reparse points, includes TailRemote.exe, and (when requireSignature is true)
+// every executable payload (.exe, .com, .dll) passes Authenticode + pinned publisher verification.
+bool verifyPayloadDirectory(const std::wstring& rootDir,
+                            bool requireSignature,
+                            const SignerIdentity& installedSelf);
+
+// Launches an executable de-elevated in the interactive user session (never falls back to elevated launch).
+bool launchProcessUnelevated(const std::wstring& exePath,
+                             const std::wstring& args = L"",
+                             const std::wstring& workDir = L"");
+
+// Opens an http(s) URL in the default browser de-elevated via Explorer when running elevated.
+bool openUrlUnelevated(const std::wstring& url, void* ownerHwnd = nullptr);
+
 // Checks https://updates.tailremote.com/latest.json for an update.
 CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
                             const std::string& skippedVersion,
                             const std::wstring& manifestUrlOverride = L"");
 
-// Downloads (with URL fallback), verifies SHA-256 (+ Authenticode if current binary is signed),
+// Downloads (with URL fallback), verifies SHA-256 (+ Authenticode and anti-rollback version),
 // and launches either the silent setup installer or the portable --apply-update helper.
 ApplyResult downloadAndApplyUpdate(const UpdateInfo& info,
                                    bool relaunchPanel,

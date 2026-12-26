@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include "HostInternal.h"
 #include "WinFs.h"
+#include <bcrypt.h>
 #include <iphlpapi.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
@@ -46,65 +47,108 @@ static bool extractDirectCookie(const Req& req, std::string& out) {
     }
     return false;
 }
-bool isDirectCookieValid(const Req& req, const std::string& token) {
-    if (token.empty()) return false;
-    std::string val;
-    return extractDirectCookie(req, val) && constantTimeEqual(val, token);
-}
 
 namespace {
+constexpr size_t kDirectSessionBytes = 32;
+constexpr size_t kDirectSessionHexLen = kDirectSessionBytes * 2;
+constexpr size_t kMaxTrackedAuthPeers = 256;
+constexpr size_t kPerIpFailureThreshold = 5;
+constexpr size_t kGlobalFailureThreshold = 30;
+constexpr auto kFailureWindow = std::chrono::seconds(60);
+constexpr auto kLockoutDecayWindow = std::chrono::hours(2);
+constexpr int kBaseLockoutSeconds = 60;
+constexpr int kMaxLockoutSeconds = 3600;
+
+std::string generateDirectSessionToken() {
+    uint8_t bytes[kDirectSessionBytes]{};
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(kDirectSessionHexLen);
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+std::string issueDirectSessionLocked(DirectSessionStore& store, Clock::time_point now) {
+    std::string tok = generateDirectSessionToken();
+    if (tok.empty()) return {};
+    if (store.sessions.size() >= DirectSessionStore::kMaxSessions) {
+        auto oldest = store.sessions.begin();
+        for (auto it = store.sessions.begin(); it != store.sessions.end(); ++it) {
+            if (it->lastUsedAt < oldest->lastUsedAt) oldest = it;
+        }
+        store.sessions.erase(oldest);
+    }
+    store.sessions.push_back({tok, now, now});
+    return tok;
+}
+
+bool validateDirectSessionLocked(DirectSessionStore& store, std::string_view cookieVal, Clock::time_point now) {
+    if (cookieVal.size() != kDirectSessionHexLen) return false;
+    size_t matchedIdx = store.sessions.size();
+    for (size_t i = 0; i < store.sessions.size(); ++i) {
+        if (constantTimeEqual(store.sessions[i].token, cookieVal)) {
+            matchedIdx = i;
+        }
+    }
+    if (matchedIdx < store.sessions.size()) {
+        store.sessions[matchedIdx].lastUsedAt = now;
+        return true;
+    }
+    return false;
+}
+
+bool isCrossSiteApiRequest(const Req& r) {
+    if (!r.path.starts_with("/api/")) return false;
+    const std::string fetchSite = toLowerCopy(trim(r.get_header_value("Sec-Fetch-Site")));
+    return fetchSite == "cross-site" || fetchSite == "cross-origin";
+}
+
 void replyAuthError(Res& res, std::string_view msg, int status, int retryAfter = 0) {
     if (retryAfter > 0) res.set_header("Retry-After", std::to_string(retryAfter));
     auto doc = MutJsonDoc::object();
     doc.root().set("error", msg).set("authRequired", true);
     reply(res, doc, status);
 }
-constexpr size_t kMaxTrackedAuthPeers = 256;
 
-int rateLimitRetryAfterLocked(AuthFailures& authFailures, const std::string& peer, Clock::time_point now) {
-    constexpr auto kWindow = std::chrono::seconds(60);
-    auto it = authFailures.byPeer.find(peer);
-    if (it == authFailures.byPeer.end()) return 0;
-    std::erase_if(it->second, [&](const auto& t) { return now - t >= kWindow; });
-    if (it->second.empty()) {
-        authFailures.byPeer.erase(it);
-        return 0;
-    }
-    if (it->second.size() < 5) return 0;
+int lockoutDurationSeconds(int lockouts) {
+    if (lockouts <= 1) return kBaseLockoutSeconds;
+    const int shift = std::min(lockouts - 1, 6);
+    const int sec = kBaseLockoutSeconds << shift;
+    return std::min(sec, kMaxLockoutSeconds);
+}
 
-    const auto oldest = it->second.front();
-    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest).count();
-    long long remSec = (60000 - elapsedMs + 999) / 1000;
+int remainingSeconds(Clock::time_point now, Clock::time_point until) {
+    if (now >= until) return 0;
+    const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+    long long remSec = (remMs + 999) / 1000;
     if (remSec < 1) remSec = 1;
-    if (remSec > 60) remSec = 60;
+    if (remSec > kMaxLockoutSeconds) remSec = kMaxLockoutSeconds;
     return static_cast<int>(remSec);
 }
-void recordAuthFailureLocked(AuthFailures& authFailures, const std::string& peer, Clock::time_point now) {
-    constexpr auto kWindow = std::chrono::seconds(60);
-    auto it = authFailures.byPeer.find(peer);
-    if (it == authFailures.byPeer.end() && authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
-        for (auto cur = authFailures.byPeer.begin(); cur != authFailures.byPeer.end();) {
-            std::erase_if(cur->second, [&](const auto& t) { return now - t >= kWindow; });
-            if (cur->second.empty()) cur = authFailures.byPeer.erase(cur);
-            else ++cur;
-        }
-        if (authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
-            auto oldestIt = authFailures.byPeer.begin();
-            for (auto cur = authFailures.byPeer.begin(); cur != authFailures.byPeer.end(); ++cur) {
-                if (cur->second.back() < oldestIt->second.back()) {
-                    oldestIt = cur;
-                }
-            }
-            authFailures.byPeer.erase(oldestIt);
+
+void pruneExpiredPeersLocked(AuthFailures& authFailures, Clock::time_point now) {
+    for (auto it = authFailures.byPeer.begin(); it != authFailures.byPeer.end();) {
+        std::erase_if(it->second.failures, [&](const auto& t) { return now - t >= kFailureWindow; });
+        const bool unlocked = now >= it->second.lockedUntil;
+        const bool decayed = (it->second.lockouts == 0) || (now - it->second.lastSeen >= kLockoutDecayWindow);
+        if (it->second.failures.empty() && unlocked && decayed) {
+            it = authFailures.byPeer.erase(it);
+        } else {
+            ++it;
         }
     }
-    auto& list = authFailures.byPeer[peer];
-    std::erase_if(list, [&](const auto& t) { return now - t >= kWindow; });
-    list.push_back(now);
 }
+
 void clearAuthFailuresLocked(AuthFailures& authFailures, const std::string& peer) {
     authFailures.byPeer.erase(peer);
 }
+
 bool originMatches(const std::string& actual, const std::string& expected) {
     return !actual.empty() && toLowerCopy(actual) == toLowerCopy(expected);
 }
@@ -225,25 +269,112 @@ bool checkBodyLimit(const Req& r, Res& res) {
     return true;
 }
 
-enum class DirectAuthResult { Wrong, Ok, RateLimited };
+enum class DirectAuthResult { Wrong, Ok, RateLimited, Error };
 
-DirectAuthResult attemptDirectTokenAuth(std::mutex& mutex, const DirectConfig& directCfg,
-                                        AuthFailures& authFailures, const std::string& peer,
+DirectAuthResult attemptDirectTokenAuth(HostState& state, const std::string& peer,
                                         const std::string& candidate, int& retryAfterOut,
-                                        std::string& matchedTokenOut) {
+                                        std::string& sessionTokenOut) {
     const auto now = Clock::now();
-    std::lock_guard lock(mutex);
-    retryAfterOut = rateLimitRetryAfterLocked(authFailures, peer, now);
+    std::lock_guard lock(state.mutex);
+    retryAfterOut = directAuthRateLimitRetryAfterLocked(state.authFailures, peer, now);
     if (retryAfterOut > 0) return DirectAuthResult::RateLimited;
-    if (directTokenMatches(candidate, directCfg.token)) {
-        clearAuthFailuresLocked(authFailures, peer);
-        matchedTokenOut = directCfg.token;
+    if (directTokenMatches(candidate, state.directCfg.token)) {
+        std::string sessionToken = issueDirectSessionLocked(state.directSessions, now);
+        if (sessionToken.empty()) return DirectAuthResult::Error;
+        clearAuthFailuresLocked(state.authFailures, peer);
+        sessionTokenOut = std::move(sessionToken);
         return DirectAuthResult::Ok;
     }
-    recordAuthFailureLocked(authFailures, peer, now);
+    directAuthRecordFailureLocked(state.authFailures, peer, now);
     return DirectAuthResult::Wrong;
 }
 } // namespace
+
+bool isDirectSessionCookieValidLocked(const Req& req, HostState& state) {
+    if (state.directCfg.token.empty()) return false;
+    std::string val;
+    if (!extractDirectCookie(req, val)) return false;
+    return validateDirectSessionLocked(state.directSessions, val, Clock::now());
+}
+
+int directAuthRateLimitRetryAfterLocked(AuthFailures& authFailures,
+                                        const std::string& peer,
+                                        Clock::time_point now) {
+    int retry = remainingSeconds(now, authFailures.globalLockedUntil);
+    auto it = authFailures.byPeer.find(peer);
+    if (it != authFailures.byPeer.end()) {
+        std::erase_if(it->second.failures, [&](const auto& t) { return now - t >= kFailureWindow; });
+        const int peerRetry = remainingSeconds(now, it->second.lockedUntil);
+        if (peerRetry > retry) retry = peerRetry;
+        const bool unlocked = now >= it->second.lockedUntil;
+        const bool decayed = (it->second.lockouts == 0) || (now - it->second.lastSeen >= kLockoutDecayWindow);
+        if (it->second.failures.empty() && unlocked && decayed) {
+            authFailures.byPeer.erase(it);
+        }
+        return retry;
+    }
+    if (authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
+        pruneExpiredPeersLocked(authFailures, now);
+        if (authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
+            bool hasUnlockedEntry = false;
+            int minLockedRemaining = kMaxLockoutSeconds;
+            for (const auto& [_, st] : authFailures.byPeer) {
+                if (now >= st.lockedUntil) {
+                    hasUnlockedEntry = true;
+                    break;
+                }
+                const int rem = remainingSeconds(now, st.lockedUntil);
+                if (rem > 0 && rem < minLockedRemaining) minLockedRemaining = rem;
+            }
+            if (!hasUnlockedEntry) {
+                const int fullRetry = std::max(1, std::min(minLockedRemaining, kBaseLockoutSeconds));
+                if (fullRetry > retry) retry = fullRetry;
+            }
+        }
+    }
+    return retry;
+}
+
+void directAuthRecordFailureLocked(AuthFailures& authFailures,
+                                   const std::string& peer,
+                                   Clock::time_point now) {
+    std::erase_if(authFailures.globalFailures, [&](const auto& t) { return now - t >= kFailureWindow; });
+    authFailures.globalFailures.push_back(now);
+    if (authFailures.globalFailures.size() >= kGlobalFailureThreshold) {
+        ++authFailures.globalLockouts;
+        authFailures.globalFailures.clear();
+        authFailures.globalLockedUntil = now + std::chrono::seconds(lockoutDurationSeconds(authFailures.globalLockouts));
+    }
+
+    auto it = authFailures.byPeer.find(peer);
+    if (it == authFailures.byPeer.end() && authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
+        pruneExpiredPeersLocked(authFailures, now);
+        if (authFailures.byPeer.size() >= kMaxTrackedAuthPeers) {
+            // Never evict an actively locked-out IP; only evict the oldest unlocked entry.
+            auto evictIt = authFailures.byPeer.end();
+            for (auto cur = authFailures.byPeer.begin(); cur != authFailures.byPeer.end(); ++cur) {
+                if (now < cur->second.lockedUntil) continue;
+                if (evictIt == authFailures.byPeer.end() || cur->second.lastSeen < evictIt->second.lastSeen) {
+                    evictIt = cur;
+                }
+            }
+            if (evictIt == authFailures.byPeer.end()) {
+                return;
+            }
+            authFailures.byPeer.erase(evictIt);
+        }
+    }
+
+    auto& st = authFailures.byPeer[peer];
+    st.lastSeen = now;
+    std::erase_if(st.failures, [&](const auto& t) { return now - t >= kFailureWindow; });
+    st.failures.push_back(now);
+    if (st.failures.size() >= kPerIpFailureThreshold) {
+        ++st.lockouts;
+        st.failures.clear();
+        st.lockedUntil = now + std::chrono::seconds(lockoutDurationSeconds(st.lockouts));
+    }
+}
 
 void registerTailnetAuth(http::Server& server, HostState& state) {
     server.set_pre_routing_handler([&state](const Req& r, Res& res) {
@@ -269,7 +400,7 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
                 }
             }
         }
-        if (!allowed || r.has_header("Tailscale-Funnel-Request") ||
+        if (!allowed || r.has_header("Tailscale-Funnel-Request") || isCrossSiteApiRequest(r) ||
             (r.method != "GET" && r.method != "HEAD" && r.get_header_value("Origin") != (hostLocal ? "http://" : "https://") + host)) {
             replyError(res, "Private same-origin connection required", 403);
             return http::Server::HandlerResponse::Handled;
@@ -285,7 +416,7 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
     auto& mutex = state.mutex;
     auto& directCfg = state.directCfg;
     auto& authFailures = state.authFailures;
-    srv.set_pre_routing_handler([&](const Req& r, Res& res) {
+    srv.set_pre_routing_handler([&srv, &state, &mutex, &directCfg, &authFailures](const Req& r, Res& res) {
         DirectConfig cfgCopy;
         {
             std::lock_guard lock(mutex);
@@ -296,8 +427,14 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
             return http::Server::HandlerResponse::Handled;
         }
         auto host = r.get_header_value("Host");
-        if (r.has_header("Tailscale-Funnel-Request") || host.empty()) {
+        const uint16_t boundPort = srv.boundPort() ? srv.boundPort() : cfgCopy.port;
+        if (r.has_header("Tailscale-Funnel-Request") || host.empty() ||
+            !isAllowedDirectHostHeader(host, boundPort)) {
             replyError(res, "Direct connection required.", 403);
+            return http::Server::HandlerResponse::Handled;
+        }
+        if (isCrossSiteApiRequest(r)) {
+            replyError(res, "Open this action from TailRemote.", 403);
             return http::Server::HandlerResponse::Handled;
         }
         const bool isHTTPS = false;
@@ -308,21 +445,25 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
             const std::string pathToken = r.path.substr(3);
             if (!pathToken.empty() && pathToken.find('/') == std::string::npos) {
                 int retryAfter = 0;
-                std::string matchedToken;
+                std::string sessionToken;
                 const auto outcome =
-                    attemptDirectTokenAuth(mutex, directCfg, authFailures, peer, pathToken, retryAfter, matchedToken);
+                    attemptDirectTokenAuth(state, peer, pathToken, retryAfter, sessionToken);
                 if (outcome == DirectAuthResult::RateLimited) {
-                    replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
+                    replyAuthError(res, "Too many failed attempts. Try again later.", 429, retryAfter);
+                    return http::Server::HandlerResponse::Handled;
+                }
+                if (outcome == DirectAuthResult::Error) {
+                    replyError(res, "Could not create session.", 500);
                     return http::Server::HandlerResponse::Handled;
                 }
                 res.status = 302;
                 res.set_header("Location", "/");
                 res.set_header("Cache-Control", "no-store");
+                res.set_header("Referrer-Policy", "no-referrer");
                 res.set_header("X-Frame-Options", "DENY");
                 res.set_header("X-Content-Type-Options", "nosniff");
                 if (outcome == DirectAuthResult::Ok) {
-                    res.set_header("Referrer-Policy", "no-referrer");
-                    res.set_header("Set-Cookie", makeDirectCookie(matchedToken, isHTTPS));
+                    res.set_header("Set-Cookie", makeDirectCookie(sessionToken, isHTTPS));
                 }
                 res.set_content("", "text/plain");
                 return http::Server::HandlerResponse::Handled;
@@ -331,30 +472,31 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
 
         if (r.method == "GET" && !r.path.starts_with("/api/") && r.has_param("token")) {
             int retryAfter = 0;
-            std::string matchedToken;
-            const auto outcome = attemptDirectTokenAuth(mutex, directCfg, authFailures, peer,
-                                                        r.get_param_value("token"), retryAfter, matchedToken);
+            std::string sessionToken;
+            const auto outcome = attemptDirectTokenAuth(state, peer, r.get_param_value("token"),
+                                                        retryAfter, sessionToken);
             if (outcome == DirectAuthResult::RateLimited) {
-                replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
+                replyAuthError(res, "Too many failed attempts. Try again later.", 429, retryAfter);
+                return http::Server::HandlerResponse::Handled;
+            }
+            if (outcome == DirectAuthResult::Error) {
+                replyError(res, "Could not create session.", 500);
                 return http::Server::HandlerResponse::Handled;
             }
             if (outcome == DirectAuthResult::Ok) {
-                if (r.path == "/" || r.path == "/index.html" || r.path.starts_with("/display/")) {
-                    res.set_header("Cache-Control", "no-store");
-                    res.set_header("Set-Cookie", makeDirectCookie(matchedToken, isHTTPS));
-                    res.set_header("Referrer-Policy", "no-referrer");
-                    return http::Server::HandlerResponse::Unhandled;
-                }
                 std::string safeLoc = "/";
-                if (r.path.size() > 1 && r.path.starts_with("/") && !r.path.starts_with("//") &&
+                if (r.path != "/" && r.path != "/index.html" &&
+                    r.path.size() > 1 && r.path.starts_with("/") && !r.path.starts_with("//") &&
                     r.path.find('\\') == std::string::npos) {
                     safeLoc = r.path;
                 }
                 res.status = 302;
                 res.set_header("Location", safeLoc);
                 res.set_header("Cache-Control", "no-store");
-                res.set_header("Set-Cookie", makeDirectCookie(matchedToken, isHTTPS));
+                res.set_header("Referrer-Policy", "no-referrer");
+                res.set_header("Set-Cookie", makeDirectCookie(sessionToken, isHTTPS));
                 res.set_header("X-Frame-Options", "DENY");
+                res.set_header("X-Content-Type-Options", "nosniff");
                 res.set_content("", "text/plain");
                 return http::Server::HandlerResponse::Handled;
             }
@@ -384,14 +526,15 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
             bool invalidCookie = false;
             {
                 std::lock_guard lock(mutex);
-                retryAfter = rateLimitRetryAfterLocked(authFailures, peer, now);
+                retryAfter = directAuthRateLimitRetryAfterLocked(authFailures, peer, now);
                 if (retryAfter == 0) {
-                    if (!directCfg.token.empty() && constantTimeEqual(cookieVal, directCfg.token)) {
+                    if (!directCfg.token.empty() &&
+                        validateDirectSessionLocked(state.directSessions, cookieVal, now)) {
                         cookieAuth = true;
                     } else {
                         invalidCookie = true;
-                        recordAuthFailureLocked(authFailures, peer, now);
-                        retryAfter = rateLimitRetryAfterLocked(authFailures, peer, now);
+                        directAuthRecordFailureLocked(authFailures, peer, now);
+                        retryAfter = directAuthRateLimitRetryAfterLocked(authFailures, peer, now);
                     }
                 }
             }
@@ -399,7 +542,7 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
                 res.set_header("Set-Cookie", makeClearDirectCookie(isHTTPS));
             }
             if (retryAfter > 0) {
-                replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
+                replyAuthError(res, "Too many failed attempts. Try again later.", 429, retryAfter);
                 return http::Server::HandlerResponse::Handled;
             }
         }
@@ -422,7 +565,7 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
         return http::Server::HandlerResponse::Unhandled;
     });
 
-    srv.Post("/api/auth", [&](const Req& r, Res& res) {
+    srv.Post("/api/auth", [&state, &mutex, &authFailures](const Req& r, Res& res) {
         const std::string peer = directPeerIP(r);
         auto bodyDoc = JsonDoc::parse(r.body);
         auto body = bodyDoc.root();
@@ -431,28 +574,33 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
             int retryAfter = 0;
             {
                 std::lock_guard lock(mutex);
-                retryAfter = rateLimitRetryAfterLocked(authFailures, peer, Clock::now());
+                retryAfter = directAuthRateLimitRetryAfterLocked(authFailures, peer, Clock::now());
             }
             if (retryAfter > 0) {
-                replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
+                replyAuthError(res, "Too many failed attempts. Try again later.", 429, retryAfter);
                 return;
             }
             replyAuthError(res, "Enter the passcode to connect.", 400);
             return;
         }
         int retryAfter = 0;
-        std::string matchedToken;
-        const auto outcome = attemptDirectTokenAuth(mutex, directCfg, authFailures, peer, trim(body.str("token")),
-                                                    retryAfter, matchedToken);
+        std::string sessionToken;
+        const auto outcome = attemptDirectTokenAuth(state, peer, trim(body.str("token")),
+                                                    retryAfter, sessionToken);
         if (outcome == DirectAuthResult::RateLimited) {
-            replyAuthError(res, "Too many failed attempts. Try again in a minute.", 429, retryAfter);
+            replyAuthError(res, "Too many failed attempts. Try again later.", 429, retryAfter);
+            return;
+        }
+        if (outcome == DirectAuthResult::Error) {
+            replyError(res, "Could not create session.", 500);
             return;
         }
         if (outcome == DirectAuthResult::Wrong) {
             replyAuthError(res, "Incorrect passcode.", 401);
             return;
         }
-        res.set_header("Set-Cookie", makeDirectCookie(matchedToken, false));
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("Set-Cookie", makeDirectCookie(sessionToken, false));
         auto okDoc = MutJsonDoc::object();
         okDoc.root().set("ok", true);
         reply(res, okDoc, 200);
@@ -462,10 +610,12 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
 void expireAuthFailures(HostState& state) {
     const auto now = Clock::now();
     std::lock_guard lock(state.mutex);
-    for (auto it = state.authFailures.byPeer.begin(); it != state.authFailures.byPeer.end();) {
-        std::erase_if(it->second, [&](const auto& t) { return now - t >= std::chrono::seconds(60); });
-        if (it->second.empty()) it = state.authFailures.byPeer.erase(it);
-        else ++it;
+    std::erase_if(state.authFailures.globalFailures, [&](const auto& t) { return now - t >= kFailureWindow; });
+    if (state.authFailures.globalFailures.empty() &&
+        now >= state.authFailures.globalLockedUntil &&
+        (state.authFailures.globalLockouts > 0 && now - state.authFailures.globalLockedUntil >= kLockoutDecayWindow)) {
+        state.authFailures.globalLockouts = 0;
     }
+    pruneExpiredPeersLocked(state.authFailures, now);
 }
 } // namespace tv::host_detail
