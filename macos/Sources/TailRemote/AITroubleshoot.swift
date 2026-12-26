@@ -4,14 +4,28 @@ import Foundation
 enum AITroubleshoot {
     static let skillURL = "https://tailremote.com/SKILL.md"
 
-    static func redact(_ text: String) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: #"(?i)\btoken=[^\s&'"`,;)\]]+"#
-        ) else {
-            return text
+    private static let redactionRules: [(regex: NSRegularExpression, template: String)] = {
+        let specs: [(String, String)] = [
+            (#"(?i)\btoken=[^\s&'"`,;)\]]+"#, "token=<redacted>"),
+            (#"(?i)\btr_direct=[^\s&'"`,;)\]]+"#, "tr_direct=<redacted>"),
+            (#"(?i)\bX-TailRemote-Local\s*:\s*\S+"#, "X-TailRemote-Local: <redacted>"),
+            (#"/[tT]/[A-Za-z0-9-]+"#, "/t/<redacted>"),
+            (#"(?i)\bhttps?://[A-Za-z0-9.-]+\.ts\.net(?::\d+)?(?:/[^\s'"`,;)\]]*)?"#, "https://<redacted>.ts.net"),
+            (#"(?i)\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.ts\.net(?::\d+)?"#, "<redacted>.ts.net")
+        ]
+        return specs.compactMap { pattern, template in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, template)
         }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "token=<redacted>")
+    }()
+
+    static func redact(_ text: String) -> String {
+        var result = text
+        for rule in redactionRules {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = rule.regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: rule.template)
+        }
+        return result
     }
 
     static var platformDescription: String {

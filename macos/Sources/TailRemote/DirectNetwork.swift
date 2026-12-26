@@ -39,13 +39,37 @@ struct DirectNetworkConfig: Equatable, Sendable {
     private static let crockfordAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
     static let shortTokenLength = 6
 
-    static func generateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: shortTokenLength)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+    private static func secureRandomBytes(count: Int) -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { return nil }
+        return bytes
+    }
+
+    static func generateToken(randomBytes: ((Int) -> [UInt8]?)? = nil) -> String {
+        let provider = randomBytes ?? secureRandomBytes
+        guard let bytes = provider(shortTokenLength), bytes.count == shortTokenLength else {
+            return ""
+        }
         var chars = [UInt8]()
         chars.reserveCapacity(shortTokenLength)
         for b in bytes {
             chars.append(crockfordAlphabet[Int(b & 31)])
+        }
+        return String(decoding: chars, as: UTF8.self)
+    }
+
+    static func generateSessionToken(randomBytes: ((Int) -> [UInt8]?)? = nil) -> String? {
+        let provider = randomBytes ?? secureRandomBytes
+        guard let bytes = provider(LocalKeyStore.keyByteCount), bytes.count == LocalKeyStore.keyByteCount else {
+            return nil
+        }
+        let hex: [UInt8] = Array("0123456789abcdef".utf8)
+        var chars = [UInt8]()
+        chars.reserveCapacity(bytes.count * 2)
+        for b in bytes {
+            chars.append(hex[Int(b >> 4)])
+            chars.append(hex[Int(b & 0x0F)])
         }
         return String(decoding: chars, as: UTF8.self)
     }
@@ -103,6 +127,100 @@ struct DirectNetworkInterface: Equatable, Sendable {
 enum DirectNetwork {
     static func interfaces() -> [DirectNetworkInterface] {
         enumerateInterfaces(collectLinkLocal: false).active
+    }
+
+    static func allLocalIPv4Addresses() -> Set<String> {
+        let lists = enumerateInterfaces(collectLinkLocal: true)
+        var ips = Set<String>()
+        for iface in lists.active { ips.insert(iface.address) }
+        for iface in lists.linkLocal { ips.insert(iface.address) }
+        return ips
+    }
+
+    static func parseHostAuthority(_ raw: String) -> (host: String, port: UInt16?)? {
+        guard !raw.isEmpty else { return nil }
+        for b in raw.utf8 {
+            // Reject control characters, whitespace, and URI delimiters that cannot appear in Host.
+            if b <= 0x20 || b >= 0x7F || b == 0x40 || b == 0x2F || b == 0x5C || b == 0x3F || b == 0x23 {
+                return nil
+            }
+        }
+        let hostPart: Substring
+        let portPart: Substring?
+        if raw.hasPrefix("[") {
+            guard let closeBracket = raw.firstIndex(of: "]") else { return nil }
+            let inner = raw[raw.index(after: raw.startIndex)..<closeBracket]
+            guard !inner.isEmpty, !inner.contains("["), !inner.contains("]") else { return nil }
+            hostPart = inner
+            let rest = raw[raw.index(after: closeBracket)...]
+            if rest.isEmpty {
+                portPart = nil
+            } else {
+                guard rest.hasPrefix(":") else { return nil }
+                portPart = rest.dropFirst()
+            }
+        } else {
+            guard !raw.contains("["), !raw.contains("]") else { return nil }
+            if let firstColon = raw.firstIndex(of: ":") {
+                guard raw.lastIndex(of: ":") == firstColon else { return nil }
+                hostPart = raw[..<firstColon]
+                portPart = raw[raw.index(after: firstColon)...]
+            } else {
+                hostPart = raw[...]
+                portPart = nil
+            }
+        }
+        guard !hostPart.isEmpty else { return nil }
+        let parsedPort: UInt16?
+        if let portPart {
+            guard !portPart.isEmpty,
+                  portPart.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let value = UInt16(portPart), value > 0 else {
+                return nil
+            }
+            parsedPort = value
+        } else {
+            parsedPort = nil
+        }
+        return (String(hostPart), parsedPort)
+    }
+
+    private static func isValidLocalMDNSHost(_ host: String) -> Bool {
+        var candidate = host.lowercased()
+        if candidate.hasSuffix(".") {
+            candidate.removeLast()
+        }
+        guard candidate.hasSuffix(".local") else { return false }
+        let label = candidate.dropLast(".local".count)
+        guard !label.isEmpty, label.utf8.count <= 63 else { return false }
+        guard !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+        return label.utf8.allSatisfy { b in
+            (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x2D
+        }
+    }
+
+    static func isAllowedDirectHost(
+        _ hostHeader: String,
+        boundPort: UInt16,
+        localIPv4s: Set<String>? = nil
+    ) -> Bool {
+        guard boundPort > 0, let parsed = parseHostAuthority(hostHeader) else {
+            return false
+        }
+        if let port = parsed.port {
+            guard port == boundPort else { return false }
+        } else {
+            guard boundPort == 80 else { return false }
+        }
+        let normalized = normalizeMappedIPv4(parsed.host).lowercased()
+        if normalized == "127.0.0.1" || normalized == "::1" || normalized == "localhost" {
+            return true
+        }
+        if isValidLocalMDNSHost(normalized) {
+            return true
+        }
+        let allowedIPs = localIPv4s ?? allLocalIPv4Addresses()
+        return allowedIPs.contains(normalized)
     }
 
     static func resolveHostIP(hostHeader: String?, clientIP: String?) -> String? {
@@ -428,7 +546,8 @@ enum SettingsStore {
                 return DirectNetworkConfig(enabled: enabled, port: port, token: token)
             }
         }
-        return DirectNetworkConfig(enabled: !tailscaleInstalled())
+        _ = tailscaleInstalled
+        return DirectNetworkConfig(enabled: false)
     }
 
     static func saveDirectNetwork(_ config: DirectNetworkConfig, to url: URL = defaultURL) throws {

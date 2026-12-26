@@ -641,11 +641,45 @@ final class PlatformTransfer {
         String(s.unicodeScalars.filter { !isBidiControlScalar($0) })
     }
 
+    private nonisolated static func truncateUTF8(_ s: String, maxBytes: Int) -> String {
+        guard maxBytes > 0, s.utf8.count > maxBytes else { return s }
+        var out = ""
+        var used = 0
+        for ch in s {
+            let size = ch.utf8.count
+            if used + size > maxBytes { break }
+            out.append(ch)
+            used += size
+        }
+        return out
+    }
+
+    private nonisolated static func clampFilenameBytes(_ name: String, maxBytes: Int = maxSegmentBytes) -> String {
+        guard maxBytes > 0, name.utf8.count > maxBytes else { return name }
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+            let ext = String(name[dot...])
+            if ext.utf8.count <= 32, ext.utf8.count < maxBytes {
+                let stemBudget = maxBytes - ext.utf8.count
+                let stem = truncateUTF8(String(name[..<dot]), maxBytes: stemBudget)
+                if !stem.isEmpty {
+                    return stem + ext
+                }
+            }
+        }
+        return truncateUTF8(name, maxBytes: maxBytes)
+    }
+
     nonisolated static func sanitizeFilename(_ raw: String) -> String {
         let decoded = raw.removingPercentEncoding ?? raw
-        let base = stripBidiControlChars(URL(fileURLWithPath: decoded).lastPathComponent)
+        let cleaned = String(decoded.unicodeScalars.filter { scalar in
+            scalar.value >= 0x20 && scalar.value != 0x7F && !isBidiControlScalar(scalar)
+        })
+        let lastComponent = cleaned.split(separator: "/").last.map(String.init) ?? ""
+        var base = lastComponent
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        base = clampFilenameBytes(base, maxBytes: maxSegmentBytes)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if base.isEmpty || base == "." || base == ".." {
             return "file-\(Int(Date().timeIntervalSince1970))"
@@ -663,17 +697,24 @@ final class PlatformTransfer {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
-        let initial = directory.appendingPathComponent(filename)
+        let safeName = clampFilenameBytes(filename, maxBytes: maxSegmentBytes)
+        let initial = directory.appendingPathComponent(safeName)
         if let handle = try tryOpen(initial) { return (initial, handle) }
 
         let ext = initial.pathExtension
-        let stem = ext.isEmpty ? filename : String(filename.dropLast(ext.count + 1))
+        let stem = ext.isEmpty ? safeName : String(safeName.dropLast(ext.count + 1))
         for i in 1...999 {
-            let nextName = ext.isEmpty ? "\(stem) (\(i))" : "\(stem) (\(i)).\(ext)"
+            let suffix = ext.isEmpty ? " (\(i))" : " (\(i)).\(ext)"
+            let stemBudget = max(1, maxSegmentBytes - suffix.utf8.count)
+            let clampedStem = truncateUTF8(stem, maxBytes: stemBudget)
+            let nextName = "\(clampedStem)\(suffix)"
             let next = directory.appendingPathComponent(nextName)
             if let handle = try tryOpen(next) { return (next, handle) }
         }
-        let fallback = directory.appendingPathComponent("\(UUID().uuidString)-\(filename)")
+        let prefix = "\(UUID().uuidString)-"
+        let tailBudget = max(1, maxSegmentBytes - prefix.utf8.count)
+        let fallbackName = prefix + clampFilenameBytes(safeName, maxBytes: tailBudget)
+        let fallback = directory.appendingPathComponent(fallbackName)
         guard let handle = try tryOpen(fallback) else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(EEXIST))
         }

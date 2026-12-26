@@ -137,4 +137,15 @@ final class DirectBonjourTests: XCTestCase {
         advertiser.stop()
         XCTAssertFalse(advertiser.isAdvertising)
     }
+
+    func testSyncDoesNotAdvertiseTailscaleURLWhenDirectModeDisabled() {
+        let advertiser = DirectNetworkAdvertiser()
+        defer { advertiser.stop() }
+
+        advertiser.sync(remoteURL: "https://studio-mac.tail1234.ts.net:7443", directPort: nil)
+        XCTAssertFalse(advertiser.isAdvertising)
+
+        advertiser.sync(remoteURL: "https://studio-mac.tail1234.ts.net:7443", directPort: 0)
+        XCTAssertFalse(advertiser.isAdvertising)
+    }
 }

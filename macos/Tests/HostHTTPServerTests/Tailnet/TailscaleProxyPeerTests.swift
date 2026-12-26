@@ -249,8 +249,8 @@ final class TailscaleProxyPeerTests: XCTestCase {
             )
         )
 
-        // Restricted PCB + root Tailscale daemon + empty netstat + socket stays ESTABLISHED.
-        XCTAssertTrue(
+        // Restricted PCB + root Tailscale daemon + unavailable netstat MUST fail closed (cross-UID bypass fix).
+        XCTAssertFalse(
             TailscaleProxyPeer.evaluateLoopbackProxy(
                 clientPort: clientPort,
                 serverPort: serverPort,
@@ -264,22 +264,38 @@ final class TailscaleProxyPeerTests: XCTestCase {
             )
         )
 
-        // Restricted PCB + close race: socket leaves ESTABLISHED before post-scan re-check.
-        var pcbCalls = 0
+        // Restricted PCB + working netstat matching a trusted root Tailscale PID must succeed.
+        let matchingNetstat = """
+        Active Internet connections (including servers)
+        Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)          rxbytes      txbytes  rhiwat  shiwat          process:pid    state
+        tcp4       0      0  127.0.0.1.62008        127.0.0.1.17581        ESTABLISHED            0            0  131072  131072 io.tailscale.ipn:892    00182
+        """
+        XCTAssertTrue(
+            TailscaleProxyPeer.evaluateLoopbackProxy(
+                clientPort: clientPort,
+                serverPort: serverPort,
+                currentUID: myUID,
+                pcbLookup: { .restrictedServerEstablished },
+                findSameUserPID: { nil },
+                isSignedTailscalePID: { _ in false },
+                isTrustedPID: { $0 == 892 },
+                hasRootDaemon: { true },
+                runNetstat: { .output(matchingNetstat) }
+            )
+        )
+
+        // Restricted PCB + working netstat matching an untrusted foreign PID must fail closed.
         XCTAssertFalse(
             TailscaleProxyPeer.evaluateLoopbackProxy(
                 clientPort: clientPort,
                 serverPort: serverPort,
                 currentUID: myUID,
-                pcbLookup: {
-                    pcbCalls += 1
-                    return pcbCalls == 1 ? .restrictedServerEstablished : .notFound
-                },
+                pcbLookup: { .restrictedServerEstablished },
                 findSameUserPID: { nil },
                 isSignedTailscalePID: { _ in false },
                 isTrustedPID: { _ in false },
                 hasRootDaemon: { true },
-                runNetstat: { .unavailable }
+                runNetstat: { .output(matchingNetstat) }
             )
         )
 

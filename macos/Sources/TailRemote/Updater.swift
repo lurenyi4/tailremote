@@ -33,6 +33,7 @@ final class AppUpdater {
     private var pendingManualAlert = false
     private var checkWaiters: [@MainActor (String?) -> Void] = []
     let makeSessionConfiguration: () -> URLSessionConfiguration
+    let allowDownloadURL: @Sendable (URL) -> Bool
     private let executableURLProvider: @Sendable () -> URL?
     private let cachedInitialVersion: String?
 
@@ -40,11 +41,18 @@ final class AppUpdater {
         manifestURL: URL = AppUpdater.manifestURL,
         now: @escaping () -> Date = Date.init,
         makeSessionConfiguration: @escaping () -> URLSessionConfiguration = { .ephemeral },
-        executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() }
+        executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() },
+        allowDownloadURL: (@Sendable (URL) -> Bool)? = nil
     ) {
         self.manifestEndpoint = manifestURL
         self.now = now
         self.makeSessionConfiguration = makeSessionConfiguration
+        #if TAILREMOTE_RELEASE_APP
+        _ = allowDownloadURL
+        self.allowDownloadURL = UpdateManifest.isTrustedDownloadURL
+        #else
+        self.allowDownloadURL = allowDownloadURL ?? UpdateManifest.isTrustedDownloadURL
+        #endif
         self.executableURLProvider = executableURLProvider
         self.cachedInitialVersion = InstalledAppBundle.resolve(executableURL: executableURLProvider())?.version
     }
@@ -299,7 +307,10 @@ final class AppUpdater {
               SemVer.isNewer(version, than: installed.version) else {
             return nil
         }
-        guard let selected = asset.preferredDownload(supportsArm64Xz: Self.supportsArm64XzOTA(osVersion: osVersion)) else {
+        guard let selected = asset.preferredDownload(
+            supportsArm64Xz: Self.supportsArm64XzOTA(osVersion: osVersion),
+            allowURL: allowDownloadURL
+        ) else {
             return nil
         }
         return UpdateRelease(
@@ -314,11 +325,17 @@ final class AppUpdater {
         let opID = cancelActiveOperation()
         lastAvailableRelease = release
         let target: InstalledAppBundle
+        let trustedURLs = release.urls.filter(allowDownloadURL)
         do {
             target = try requireInstalledApp()
             guard SemVer.isNewer(release.version, than: target.version) else {
                 throw NSError(domain: "TailRemoteUpdater", code: 11, userInfo: [
                     NSLocalizedDescriptionKey: "Update version \(release.version) is not newer than installed version \(target.version)."
+                ])
+            }
+            guard !trustedURLs.isEmpty else {
+                throw NSError(domain: "TailRemoteUpdater", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "No trusted HTTPS download URL available."
                 ])
             }
             try Self.checkInstallWritable(for: target)
@@ -329,7 +346,7 @@ final class AppUpdater {
         }
         state = .downloading(version: release.version, progress: 0)
         downloadWithFallback(
-            urls: release.urls,
+            urls: trustedURLs,
             index: 0,
             lastError: nil,
             opID: opID,

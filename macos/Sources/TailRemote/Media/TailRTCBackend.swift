@@ -501,6 +501,13 @@ final class TailRTCSession: @unchecked Sendable {
         tailrtc_set_preferred_codec(rtc, wantHEVC ? "H265" : "H264")
         tailrtc_set_prefer_h265_main10(rtc, options.hdr && wantHEVC ? 1 : 0)
         tailrtc_set_tailscale_only(rtc, options.direct ? 0 : 1)
+        if !options.direct, let peerIP = options.allowedPeerIP, !peerIP.isEmpty {
+            peerIP.withCString { ptr in
+                tailrtc_set_allowed_peer_ip(rtc, ptr)
+            }
+        } else {
+            tailrtc_set_allowed_peer_ip(rtc, nil)
+        }
         if let fixedBps {
             tailrtc_set_bitrate_limits(rtc, UInt32(fixedBps), UInt32(fixedBps))
         } else {

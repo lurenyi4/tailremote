@@ -2,6 +2,28 @@ import Foundation
 import MachO
 
 struct UpdateManifest: Sendable {
+    static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "dl.tailremote.com",
+        "updates.tailremote.com"
+    ]
+
+    static func isTrustedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil else {
+            return false
+        }
+        if let port = url.port, port != 443 {
+            return false
+        }
+        return allowedDownloadHosts.contains(host)
+    }
+
     struct PlatformAsset: Sendable {
         let version: String?
         let urls: [String]?
@@ -31,30 +53,48 @@ struct UpdateManifest: Sendable {
             self.xzArm64Sha256 = rawXzArm64Sha?.isEmpty == false ? rawXzArm64Sha : nil
         }
 
-        var resolvedURLs: [URL] {
+        private var rawURLs: [URL] {
             let raw = (urls?.isEmpty == false ? urls! : (url.map { [$0] } ?? []))
             return raw.compactMap { URL(string: $0) }
         }
 
-        var resolvedXzURLs: [URL] {
+        private var rawXzURLs: [URL] {
             let raw = (xzUrls?.isEmpty == false ? xzUrls! : (xzUrl.flatMap { $0.isEmpty ? nil : [$0] } ?? []))
             return raw.compactMap { URL(string: $0) }
         }
 
-        var resolvedXzArm64URLs: [URL] {
+        private var rawXzArm64URLs: [URL] {
             let raw = (xzArm64Urls?.isEmpty == false ? xzArm64Urls! : (xzArm64Url.flatMap { $0.isEmpty ? nil : [$0] } ?? []))
             return raw.compactMap { URL(string: $0) }
         }
 
-        func preferredDownload(supportsArm64Xz: Bool) -> (urls: [URL], sha256: String)? {
-            if supportsArm64Xz, !resolvedXzArm64URLs.isEmpty, let sha = xzArm64Sha256 {
-                return (resolvedXzArm64URLs, sha.lowercased())
+        var resolvedURLs: [URL] {
+            rawURLs.filter(UpdateManifest.isTrustedDownloadURL)
+        }
+
+        var resolvedXzURLs: [URL] {
+            rawXzURLs.filter(UpdateManifest.isTrustedDownloadURL)
+        }
+
+        var resolvedXzArm64URLs: [URL] {
+            rawXzArm64URLs.filter(UpdateManifest.isTrustedDownloadURL)
+        }
+
+        func preferredDownload(
+            supportsArm64Xz: Bool,
+            allowURL: (URL) -> Bool = UpdateManifest.isTrustedDownloadURL
+        ) -> (urls: [URL], sha256: String)? {
+            let arm64Xz = rawXzArm64URLs.filter(allowURL)
+            if supportsArm64Xz, !arm64Xz.isEmpty, let sha = xzArm64Sha256 {
+                return (arm64Xz, sha.lowercased())
             }
-            if !resolvedXzURLs.isEmpty, let sha = xzSha256 {
-                return (resolvedXzURLs, sha.lowercased())
+            let xz = rawXzURLs.filter(allowURL)
+            if !xz.isEmpty, let sha = xzSha256 {
+                return (xz, sha.lowercased())
             }
-            guard !resolvedURLs.isEmpty else { return nil }
-            return (resolvedURLs, sha256.lowercased())
+            let standard = rawURLs.filter(allowURL)
+            guard !standard.isEmpty else { return nil }
+            return (standard, sha256.lowercased())
         }
     }
 

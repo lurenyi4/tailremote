@@ -229,4 +229,21 @@ final class PlatformTransferTests: XCTestCase {
         try r2.handle?.close()
         XCTAssertEqual(r2.url.lastPathComponent, "测试_ملف.txt")
     }
+
+    func testSanitizeFilenameStripsControlCharsNULAndClamps255Bytes() throws {
+        XCTAssertTrue(PlatformTransfer.sanitizeFilename("..%00").hasPrefix("file-"))
+        XCTAssertEqual(PlatformTransfer.sanitizeFilename("a.sh%00.png"), "a.sh.png")
+        XCTAssertEqual(PlatformTransfer.sanitizeFilename("line\nbreak\r\t\u{7F}.txt"), "linebreak.txt")
+        XCTAssertTrue(PlatformTransfer.sanitizeFilename("\0\n\r\t\u{7F}").hasPrefix("file-"))
+
+        let longASCII = String(repeating: "a", count: 300) + ".txt"
+        let clampedASCII = PlatformTransfer.sanitizeFilename(longASCII)
+        XCTAssertEqual(clampedASCII.utf8.count, PlatformTransfer.maxSegmentBytes)
+        XCTAssertTrue(clampedASCII.hasSuffix(".txt"))
+
+        let longCJK = String(repeating: "测", count: 100) + ".png"
+        let clampedCJK = PlatformTransfer.sanitizeFilename(longCJK)
+        XCTAssertLessThanOrEqual(clampedCJK.utf8.count, PlatformTransfer.maxSegmentBytes)
+        XCTAssertTrue(clampedCJK.hasSuffix(".png"))
+    }
 }

@@ -92,38 +92,8 @@ final class DropTargetTests: XCTestCase {
     func testDropTargetEndpointValidatesCoordsAndReturnsPayload() async throws {
         let host = HostController()
 
-        // Missing query params -> 400.
-        let badGet = HostRequest(
-            method: "GET",
-            path: "/api/drop-target",
-            body: Data(),
-            local: true,
-            direct: false,
-            directToken: nil,
-            clientIP: nil,
-            hostHeader: "127.0.0.1:17581",
-            query: ["x": "0.5"]
-        )
-        let badGetResp = await host.handle(badGet)
-        XCTAssertEqual(badGetResp.status, 400)
-
-        // NaN coordinate -> 400.
-        let nanGet = HostRequest(
-            method: "GET",
-            path: "/api/drop-target",
-            body: Data(),
-            local: true,
-            direct: false,
-            directToken: nil,
-            clientIP: nil,
-            hostHeader: "127.0.0.1:17581",
-            query: ["x": "nan", "y": "0.5"]
-        )
-        let nanGetResp = await host.handle(nanGet)
-        XCTAssertEqual(nanGetResp.status, 400)
-
-        // Valid GET -> 200 with kind, label, pasteShortcut.
-        let okGet = HostRequest(
+        // GET /api/drop-target must be rejected with 405 Method Not Allowed (CSRF defense).
+        let getReq = HostRequest(
             method: "GET",
             path: "/api/drop-target",
             body: Data(),
@@ -134,15 +104,60 @@ final class DropTargetTests: XCTestCase {
             hostHeader: "127.0.0.1:17581",
             query: ["x": "0.5", "y": "0.5"]
         )
-        let okGetResp = await host.handle(okGet)
-        XCTAssertEqual(okGetResp.status, 200)
-        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: okGetResp.body) as? [String: Any])
+        let getResp = await host.handle(getReq)
+        XCTAssertEqual(getResp.status, 405)
+
+        // Missing query params on POST -> 400.
+        let badPost = HostRequest(
+            method: "POST",
+            path: "/api/drop-target",
+            body: Data(),
+            local: true,
+            direct: false,
+            directToken: nil,
+            clientIP: nil,
+            hostHeader: "127.0.0.1:17581",
+            query: ["x": "0.5"]
+        )
+        let badPostResp = await host.handle(badPost)
+        XCTAssertEqual(badPostResp.status, 400)
+
+        // NaN coordinate on POST -> 400.
+        let nanPost = HostRequest(
+            method: "POST",
+            path: "/api/drop-target",
+            body: Data(),
+            local: true,
+            direct: false,
+            directToken: nil,
+            clientIP: nil,
+            hostHeader: "127.0.0.1:17581",
+            query: ["x": "nan", "y": "0.5"]
+        )
+        let nanPostResp = await host.handle(nanPost)
+        XCTAssertEqual(nanPostResp.status, 400)
+
+        // Valid POST with query string and empty body -> 200 with kind, label, pasteShortcut.
+        let okQueryPost = HostRequest(
+            method: "POST",
+            path: "/api/drop-target",
+            body: Data(),
+            local: true,
+            direct: false,
+            directToken: nil,
+            clientIP: nil,
+            hostHeader: "127.0.0.1:17581",
+            query: ["x": "0.5", "y": "0.5"]
+        )
+        let okQueryPostResp = await host.handle(okQueryPost)
+        XCTAssertEqual(okQueryPostResp.status, 200)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: okQueryPostResp.body) as? [String: Any])
         let kind = try XCTUnwrap(json["kind"] as? String)
         XCTAssertTrue(["folder", "desktop", "app", "downloads"].contains(kind), "Unexpected kind: \(kind)")
         XCTAssertNotNil(json["label"] as? String)
         XCTAssertEqual(json["pasteShortcut"] as? String, "⌘V")
 
-        // Valid POST -> 200.
+        // Valid POST with JSON body -> 200.
         let okPost = HostRequest(
             method: "POST",
             path: "/api/drop-target",

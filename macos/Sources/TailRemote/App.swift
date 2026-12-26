@@ -123,7 +123,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
-            localKeyURL: localKeyURL
+            localKeyURL: localKeyURL,
+            tailnetPeerRefresher: {
+                await Task.detached(priority: .utility) {
+                    try? TSAccess.currentAllowedIPsSync()
+                }.value
+            }
         )
         host.onDirectConfigChanged = { [server] config, done in
             guard let server else { done(nil); return }
@@ -284,7 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let access = try await TSAccess.connectWithGrace(wasConnected: wasConnected)
             guard !Task.isCancelled else { return isTailnetOnline }
-            await server.setRemoteURL(access.url)
+            await server.setRemoteURL(access.url, allowedIPs: access.allowedIPs)
             host.access = access
             host.networkError = access.online ? nil : TSAccess.AccessError.reconnecting.errorDescription
         } catch is CancellationError {

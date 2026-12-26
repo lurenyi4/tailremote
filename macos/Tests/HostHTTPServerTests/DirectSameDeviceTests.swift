@@ -184,18 +184,35 @@ final class DirectSameDeviceTests: XCTestCase {
         let localPort = try XCTUnwrap(boundPort)
         try await srv.configureDirect(DirectNetworkConfig(enabled: true, port: directPort, token: token))
 
-        // Exercise directPort over loopback TCP with both direct and forwarded Host/Origin authorities.
-        for forwardedHost in ["127.0.0.1:\(directPort)", "127.0.0.1:19999"] {
-            let unauth = try request("/api/status", hostHeader: forwardedHost, on: directPort)
+        // Exercise directPort over loopback TCP with valid local authorities, and verify mismatched port / DNS rebinding are rejected.
+        for badHost in ["127.0.0.1:19999", "evil.example:\(directPort)"] {
+            let rejected = try request("/api/status", hostHeader: badHost, on: directPort)
+            XCTAssertEqual(rejected.status, 403, "Host \(badHost) must be rejected with 403")
+        }
+
+        for allowedHost in ["127.0.0.1:\(directPort)", "localhost:\(directPort)"] {
+            let unauth = try request("/api/status", hostHeader: allowedHost, on: directPort)
             XCTAssertEqual(unauth.status, 401)
 
-            let page = try request("/?token=\(token)", hostHeader: forwardedHost, on: directPort)
+            let bootstrap = try request("/?token=\(token)", hostHeader: allowedHost, on: directPort)
+            XCTAssertEqual(bootstrap.status, 302)
+            XCTAssertEqual(bootstrap.headers["location"], "/")
+            XCTAssertEqual(bootstrap.headers["referrer-policy"], "no-referrer")
+            let cookiePair = try XCTUnwrap(
+                bootstrap.headers["set-cookie"]?.split(separator: ";").first.map(String.init)
+            )
+            let authHeaders = ["Cookie": cookiePair]
+
+            let page = try request("/", hostHeader: allowedHost, headers: authHeaders, on: directPort)
             XCTAssertEqual(page.status, 200)
+            XCTAssertEqual(page.headers["content-security-policy"], HostHTTPServer.htmlContentSecurityPolicy)
+            XCTAssertEqual(page.headers["referrer-policy"], "no-referrer")
             let html = String(decoding: page.body, as: UTF8.self)
+            XCTAssertTrue(html.contains("<script type=\"application/json\" id=\"tr-initial-status\">"))
+            XCTAssertFalse(html.contains("window.__trInitialStatus"))
             XCTAssertTrue(html.contains("\"sameDevice\":false"), "initial status HTML on direct port should set sameDevice:false")
 
-            let authHeaders = ["Cookie": "tr_direct=\(token)"]
-            let statusResp = try request("/api/status", hostHeader: forwardedHost, headers: authHeaders, on: directPort)
+            let statusResp = try request("/api/status", hostHeader: allowedHost, headers: authHeaders, on: directPort)
             XCTAssertEqual(statusResp.status, 200)
             let statusJSON = try parseJSON(statusResp.body)
             XCTAssertEqual(statusJSON["sameDevice"] as? Bool, false)
@@ -208,7 +225,7 @@ final class DirectSameDeviceTests: XCTestCase {
             let badOriginResp = try request(
                 "/api/offer",
                 method: "POST",
-                hostHeader: forwardedHost,
+                hostHeader: allowedHost,
                 headers: badOriginHeaders,
                 body: Data("{}".utf8),
                 on: directPort
@@ -216,11 +233,11 @@ final class DirectSameDeviceTests: XCTestCase {
             XCTAssertEqual(badOriginResp.status, 403)
 
             var goodOriginHeaders = authHeaders
-            goodOriginHeaders["Origin"] = "http://\(forwardedHost)"
+            goodOriginHeaders["Origin"] = "http://\(allowedHost)"
             let offerResp = try request(
                 "/api/offer",
                 method: "POST",
-                hostHeader: forwardedHost,
+                hostHeader: allowedHost,
                 headers: goodOriginHeaders,
                 body: Data("{}".utf8),
                 on: directPort

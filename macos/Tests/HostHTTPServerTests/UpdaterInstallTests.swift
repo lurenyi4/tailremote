@@ -368,5 +368,90 @@ extension UpdaterMenuTests {
         XCTAssertEqual(zipProc.terminationStatus, 0, "Expected zip -y to preserve symlink entry")
         let symlinkHex = try sha256Hex(of: symlinkZip)
         XCTAssertThrowsError(try AppUpdater.verifyAndStageUpdate(zipURL: symlinkZip, expectedHex: symlinkHex, installedApp: installed))
+
+        // Strict release verification MUST fail closed on ad-hoc signed bundles (no Apple Developer ID / Team ID).
+        XCTAssertThrowsError(
+            try AppUpdater.verifyAppBundleSignature(
+                stagedAppURL: validApp,
+                installedAppURL: installedAppURL,
+                requireStrictReleaseTrust: true,
+                useRunningProcessIdentity: false,
+                assessGatekeeper: { _ in }
+            )
+        )
+    }
+
+    func testUpdateManifestDownloadURLAllowlistAndRedirectValidator() throws {
+        let allowed = [
+            "https://github.com/lurenyi4/tailremote/releases/download/v2.4.0/TailRemote.zip",
+            "https://objects.githubusercontent.com/github-production-release-asset-123/file.zip",
+            "https://release-assets.githubusercontent.com/github-production-release-asset-123/file.zip",
+            "https://dl.tailremote.com/releases/TailRemote.tar.xz",
+            "https://updates.tailremote.com/latest.json"
+        ]
+        for raw in allowed {
+            XCTAssertTrue(UpdateManifest.isTrustedDownloadURL(try XCTUnwrap(URL(string: raw))), "Expected trusted: \(raw)")
+        }
+
+        let rejected = [
+            "http://updates.tailremote.com/latest.json",
+            "http://github.com/lurenyi4/tailremote/releases/download/v2.4.0/TailRemote.zip",
+            "https://evil.example/TailRemote.zip",
+            "https://github.com.evil.example/TailRemote.zip",
+            "https://user:pass@github.com/TailRemote.zip",
+            "https://updates.tailremote.com:8443/TailRemote.zip",
+            "file:///tmp/TailRemote.zip"
+        ]
+        for raw in rejected {
+            XCTAssertFalse(UpdateManifest.isTrustedDownloadURL(try XCTUnwrap(URL(string: raw))), "Expected rejected: \(raw)")
+        }
+
+        let mixedPayload: [String: Any] = [
+            "version": "2.4.0",
+            "platforms": [
+                "macos": [
+                    "version": "2.4.0",
+                    "urls": [
+                        "http://updates.tailremote.com/insecure.zip",
+                        "https://evil.example/payload.zip",
+                        "https://dl.tailremote.com/TailRemote-2.4.0.zip"
+                    ],
+                    "sha256": String(repeating: "a", count: 64)
+                ]
+            ]
+        ]
+        let manifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: mixedPayload))
+        let asset = try XCTUnwrap(manifest.platforms["macos"])
+        XCTAssertEqual(asset.resolvedURLs.map(\.absoluteString), ["https://dl.tailremote.com/TailRemote-2.4.0.zip"])
+
+        let validator = UpdateRedirectValidator()
+        let dummySession = URLSession(configuration: .ephemeral)
+        defer { dummySession.invalidateAndCancel() }
+        let dummyTask = dummySession.dataTask(with: URL(string: "https://updates.tailremote.com/latest.json")!)
+        let dummyResp = HTTPURLResponse(
+            url: URL(string: "https://updates.tailremote.com/latest.json")!,
+            statusCode: 302,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+
+        var blockedResult: URLRequest? = URLRequest(url: URL(string: "https://evil.example/drop.zip")!)
+        validator.urlSession(
+            dummySession,
+            task: dummyTask,
+            willPerformHTTPRedirection: dummyResp,
+            newRequest: URLRequest(url: URL(string: "https://evil.example/drop.zip")!)
+        ) { blockedResult = $0 }
+        XCTAssertNil(blockedResult)
+
+        var allowedResult: URLRequest?
+        let goodRedirect = URLRequest(url: URL(string: "https://objects.githubusercontent.com/asset.zip")!)
+        validator.urlSession(
+            dummySession,
+            task: dummyTask,
+            willPerformHTTPRedirection: dummyResp,
+            newRequest: goodRedirect
+        ) { allowedResult = $0 }
+        XCTAssertEqual(allowedResult?.url, goodRedirect.url)
     }
 }

@@ -13,6 +13,7 @@ struct MediaTransportOfferOptions {
     var audio: Bool = false
     var hostIPs: [String]
     var direct: Bool = false
+    var allowedPeerIP: String? = nil
     var fixedBenchmarkBitrateBps: Int? = nil
 }
 
@@ -261,6 +262,7 @@ final class MediaEngine {
             #else
             let fixedRateBps: Int? = nil
             #endif
+            let allowedPeerIP: String? = direct ? nil : (ownerClientIP ?? viewer?.TailscaleIPs?.first)
             let options = MediaTransportOfferOptions(
                 sdp: sdp,
                 fps: fps,
@@ -272,6 +274,7 @@ final class MediaEngine {
                 audio: audio,
                 hostIPs: hostIPs,
                 direct: direct,
+                allowedPeerIP: allowedPeerIP,
                 fixedBenchmarkBitrateBps: fixedRateBps
             )
             let result = try await transport.negotiateOffer(options) { limits in

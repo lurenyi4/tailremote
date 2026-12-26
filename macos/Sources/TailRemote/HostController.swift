@@ -96,7 +96,11 @@ final class HostController {
             next.port = port
         }
         if rotateToken || (next.enabled && next.token.isEmpty) {
-            next.token = DirectNetworkConfig.generateToken()
+            let generated = DirectNetworkConfig.generateToken()
+            guard !generated.isEmpty else {
+                throw PlatformError("Could not generate Direct Network passcode.", status: 500)
+            }
+            next.token = generated
         }
         return next
     }
@@ -234,13 +238,18 @@ final class HostController {
                 let system = await PlatformStatusCache.shared.snapshot()
                 let sessions = await media.sessionSummaries()
                 response = buildStatusPayload(req, sessions: sessions, system: system)
-            case ("GET", "/api/peers"):
+            case ("GET", "/api/peers"), ("POST", "/api/peers"):
                 guard !req.direct else { throw PlatformError("Tailnet access required.", status: 403) }
                 guard let access, access.online else {
                     response = [[String: Any]]()
                     break
                 }
-                let forceRefresh = req.query["refresh"] == "1"
+                let forceRefresh: Bool
+                if req.method == "POST" {
+                    forceRefresh = req.query["refresh"] != "0"
+                } else {
+                    forceRefresh = req.local && req.query["refresh"] == "1"
+                }
                 if let peersDiscoverer {
                     response = try await peersDiscoverer(access.peers, forceRefresh)
                 } else {
@@ -281,8 +290,10 @@ final class HostController {
                     throw PlatformError("Session closed.", status: 404)
                 }
                 response = stats
-            case ("GET", "/api/drop-target"), ("POST", "/api/drop-target"):
+            case ("POST", "/api/drop-target"):
                 response = try await handleDropTarget(req)
+            case (_, "/api/drop-target"):
+                throw PlatformError("Method not allowed.", status: 405)
             case ("POST", "/api/clipboard"):
                 response = try await handleClipboardPost(req)
             case ("POST", "/api/displays"):

@@ -98,6 +98,33 @@ final class TSAccessTests: XCTestCase {
         XCTAssertTrue(enPrompt.contains("Platform: macOS 15.4.0 (arm64)"))
         XCTAssertTrue(enPrompt.contains("Version: 1.2.3"))
         XCTAssertTrue(enPrompt.contains("Error: exit code 127"))
+
+        let secretInput = "url=http://192.168.1.5:7444/t/A3K9M7 qr=HTTP://192.168.1.5:7444/T/B4M-8N2 cookie=tr_direct=deadbeef01234567; X-TailRemote-Local: 0123456789abcdef ts=https://my-mac.tail12345.ts.net:7443/api/status peer=studio.tail12345.ts.net:7443"
+        let redacted = AITroubleshoot.redact(secretInput)
+        XCTAssertFalse(redacted.contains("A3K9M7"))
+        XCTAssertFalse(redacted.contains("B4M-8N2"))
+        XCTAssertFalse(redacted.contains("deadbeef01234567"))
+        XCTAssertFalse(redacted.contains("0123456789abcdef"))
+        XCTAssertFalse(redacted.contains("my-mac.tail12345.ts.net"))
+        XCTAssertFalse(redacted.contains("studio.tail12345.ts.net"))
+        XCTAssertTrue(redacted.contains("/t/<redacted>"))
+        XCTAssertTrue(redacted.contains("tr_direct=<redacted>"))
+        XCTAssertTrue(redacted.contains("X-TailRemote-Local: <redacted>"))
+        XCTAssertTrue(redacted.contains("https://<redacted>.ts.net"))
+        XCTAssertTrue(redacted.contains("<redacted>.ts.net"))
+    }
+
+    func testIsTailscaleIPClassification() {
+        XCTAssertTrue(TSAccess.isTailscaleIP("100.64.0.1"))
+        XCTAssertTrue(TSAccess.isTailscaleIP("100.127.255.254"))
+        XCTAssertTrue(TSAccess.isTailscaleIP("::ffff:100.100.100.100"))
+        XCTAssertTrue(TSAccess.isTailscaleIP("fd7a:115c:a1e0::1"))
+        XCTAssertFalse(TSAccess.isTailscaleIP("100.63.255.255"))
+        XCTAssertFalse(TSAccess.isTailscaleIP("100.128.0.1"))
+        XCTAssertFalse(TSAccess.isTailscaleIP("192.168.1.1"))
+        XCTAssertFalse(TSAccess.isTailscaleIP("127.0.0.1"))
+        XCTAssertFalse(TSAccess.isTailscaleIP("fd7a:115c:a1e1::1"))
+        XCTAssertFalse(TSAccess.isTailscaleIP("not-an-ip"))
     }
 
     func testValidateStatusOfflineSelfWithValidIPAndDNSThrowsReconnecting() throws {

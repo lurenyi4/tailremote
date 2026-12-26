@@ -13,8 +13,6 @@ enum TailscaleProxyPeer {
         return req
     }()
     private static let tcpStateEstablished: Int32 = 4
-    private static let netstatStateLock = NSLock()
-    private static var netstatEmptyOutput = false
 
     enum PCBLookupResult: Equatable {
         case unavailable
@@ -83,27 +81,7 @@ enum TailscaleProxyPeer {
             return false
         case .notFound:
             return false
-        case .restrictedServerEstablished:
-            if let pid = findSameUserPID() {
-                return isSignedTailscalePID(pid)
-            }
-            switch runNetstat() {
-            case .output(let output):
-                guard let pid = parseNetstatEstablishedLoopbackPID(output, clientPort: clientPort, serverPort: serverPort) else {
-                    return false
-                }
-                return isTrustedPID(pid)
-            case .unavailable:
-                guard hasRootDaemon(),
-                      pcbLookup() == .restrictedServerEstablished else {
-                    return false
-                }
-                if let pid = findSameUserPID() {
-                    return isSignedTailscalePID(pid)
-                }
-                return pcbLookup() == .restrictedServerEstablished
-            }
-        case .unavailable:
+        case .restrictedServerEstablished, .unavailable:
             if let pid = findSameUserPID() {
                 return isSignedTailscalePID(pid)
             }
@@ -171,13 +149,6 @@ enum TailscaleProxyPeer {
     }
 
     private static func runNetstatTCP(timeout: TimeInterval = 2.0) -> NetstatResult {
-        netstatStateLock.lock()
-        let disabled = netstatEmptyOutput
-        netstatStateLock.unlock()
-        if disabled {
-            return .unavailable
-        }
-
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
         process.arguments = ["-anv", "-p", "tcp"]
@@ -205,14 +176,10 @@ enum TailscaleProxyPeer {
             return .unavailable
         }
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return .unavailable }
-        if data.isEmpty {
-            netstatStateLock.lock()
-            netstatEmptyOutput = true
-            netstatStateLock.unlock()
+        guard process.terminationStatus == 0, !data.isEmpty,
+              let output = String(data: data, encoding: .utf8) else {
             return .unavailable
         }
-        guard let output = String(data: data, encoding: .utf8) else { return .unavailable }
         return .output(output)
     }
 

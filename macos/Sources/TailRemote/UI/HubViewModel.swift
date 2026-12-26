@@ -508,8 +508,12 @@ final class HubViewModel {
 
     func copyDirectURL() {
         guard let directShareURL else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(directShareURL, forType: .string)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(directShareURL, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pb.writeObjects([item])
         directCopied = true
         directCopyResetWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -536,7 +540,8 @@ final class HubViewModel {
         switch target {
         case .tailscale:
             guard let err = networkError else { return }
-            let status = "tailscaleURL=\(remoteURL ?? "none"), directEnabled=\(directEnabled), directPort=\(directPort)"
+            let tailscaleState = remoteURL != nil ? "configured" : "none"
+            let status = "tailscaleURL=\(tailscaleState), directEnabled=\(directEnabled), directPort=\(directPort)"
             AITroubleshoot.copyPrompt(context: "Tailscale host setup", error: err, status: status)
         case .direct:
             guard let err = directError else { return }
@@ -544,7 +549,8 @@ final class HubViewModel {
             AITroubleshoot.copyPrompt(context: "Direct Network (port \(directPort))", error: err, status: status)
         case .discovery:
             guard let err = discoveryError else { return }
-            let status = "tailscaleURL=\(remoteURL ?? "none"), directEnabled=\(directEnabled)"
+            let tailscaleState = remoteURL != nil ? "configured" : "none"
+            let status = "tailscaleURL=\(tailscaleState), directEnabled=\(directEnabled)"
             AITroubleshoot.copyPrompt(context: "Tailscale peer discovery", error: err, status: status)
         }
         aiCopiedTarget = target

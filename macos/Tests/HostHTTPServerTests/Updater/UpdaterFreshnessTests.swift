@@ -30,7 +30,9 @@ extension UpdaterMenuTests {
         let clock = Locked(Date())
         let updater = AppUpdater(
             manifestURL: URL(string: "http://127.0.0.1:\(port)/latest.json")!,
-            now: { clock.value }, executableURLProvider: { executable }
+            now: { clock.value },
+            executableURLProvider: { executable },
+            allowDownloadURL: { $0.host == "127.0.0.1" && $0.port == Int(port) }
         )
         func publish(_ version: String) throws {
             let asset: [String: Any] = [

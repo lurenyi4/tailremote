@@ -312,11 +312,11 @@ extension HostController {
     @inline(never)
     func handleDropTarget(_ req: HostRequest) async throws -> Any {
         let x: Double?, y: Double?, displayParam: String?
-        if req.method == "POST" {
+        if !req.body.isEmpty {
             let payload = try JSONObject.decode(req.body)
-            x = JSONObject.double(payload, "x")
-            y = JSONObject.double(payload, "y")
-            displayParam = payload["display"] as? String
+            x = JSONObject.double(payload, "x") ?? req.query["x"].flatMap(Double.init)
+            y = JSONObject.double(payload, "y") ?? req.query["y"].flatMap(Double.init)
+            displayParam = (payload["display"] as? String) ?? req.query["display"]
         } else {
             x = req.query["x"].flatMap(Double.init)
             y = req.query["y"].flatMap(Double.init)

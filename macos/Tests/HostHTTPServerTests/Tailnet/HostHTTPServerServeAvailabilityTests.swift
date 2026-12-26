@@ -98,13 +98,18 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
     }
 
     func testReadyTransientUnavailableAndRecoveryLifecycle() async throws {
-        await server.setRemoteURL(serveURL)
+        await server.setRemoteURL(serveURL, allowedIPs: ["100.64.0.99"])
 
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
         XCTAssertEqual(try send("/api/status", headers: serveHeaders()).status, 200)
         XCTAssertEqual(
             try send("/api/offer", method: "POST", headers: serveHeaders(origin: serveOrigin), body: Data("{}".utf8)).status,
             200
+        )
+        // Unknown / forged X-Forwarded-For IP is rejected with 403 even with matching Host & verified proxy.
+        XCTAssertEqual(
+            try send("/api/status", headers: ["Host": serveHost, "X-Forwarded-For": "100.64.0.200"]).status,
+            403
         )
 
         await server.markRemoteUnavailable()
@@ -120,7 +125,7 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             XCTAssertEqual(resp.json["error"] as? String, "Tailscale is reconnecting...")
         }
 
-        await server.setRemoteURL(serveURL)
+        await server.setRemoteURL(serveURL, allowedIPs: ["100.64.0.99"])
 
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
         XCTAssertEqual(try send("/api/status", headers: serveHeaders()).status, 200)
@@ -131,12 +136,15 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
     }
 
     func testSecurityGuardsStillRejectWith403WhileUnavailable() async throws {
-        await server.setRemoteURL(serveURL)
+        await server.setRemoteURL(serveURL, allowedIPs: ["100.64.0.99"])
         await server.markRemoteUnavailable()
 
         // Unknown host (with and without X-Forwarded-For) -> 403.
         XCTAssertEqual(try send("/", headers: ["Host": "evil.ts.net:7443", "X-Forwarded-For": "100.64.0.99"]).status, 403)
         XCTAssertEqual(try send("/", headers: ["Host": "evil.ts.net:7443"]).status, 403)
+
+        // Unknown / forged X-Forwarded-For on retained host -> 403 (never 503).
+        XCTAssertEqual(try send("/", headers: ["Host": serveHost, "X-Forwarded-For": "100.64.0.200"]).status, 403)
 
         // Funnel header on retained host -> 403.
         let funnel = try send("/", headers: serveHeaders(extra: ["Tailscale-Funnel-Request": "1"]))
@@ -164,6 +172,10 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
             XCTAssertEqual(badOrigin.json["error"] as? String, "Open this action from TailRemote.")
         }
 
+        // Cross-site Sec-Fetch-Site on GET /api/* -> 403 (never 503).
+        let crossSite = try send("/api/status", headers: serveHeaders(extra: ["Sec-Fetch-Site": "cross-site"]))
+        XCTAssertEqual(crossSite.status, 403)
+
         // Local loopback remains 200.
         XCTAssertEqual(try send("/").status, 200)
         XCTAssertEqual(try send("/api/status").status, 200)
@@ -177,13 +189,13 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         XCTAssertEqual(neverValidated.json["error"] as? String, "Unknown host.")
 
         // Ready -> setRemoteURL(nil) -> 403.
-        await server.setRemoteURL(serveURL)
+        await server.setRemoteURL(serveURL, allowedIPs: ["100.64.0.99"])
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
         await server.setRemoteURL(nil)
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 403)
 
         // Ready -> markRemoteUnavailable -> setRemoteURL(nil) -> 403.
-        await server.setRemoteURL(serveURL)
+        await server.setRemoteURL(serveURL, allowedIPs: ["100.64.0.99"])
         await server.markRemoteUnavailable()
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 503)
         await server.setRemoteURL(nil)
@@ -194,10 +206,10 @@ final class HostHTTPServerServeAvailabilityTests: XCTestCase {
         let newHost = "renamed.tail12345.ts.net:7443"
         let newURL = URL(string: "https://\(newHost)")!
 
-        await server.setRemoteURL(serveURL)
+        await server.setRemoteURL(serveURL, allowedIPs: ["100.64.0.99"])
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 200)
 
-        await server.setRemoteURL(newURL)
+        await server.setRemoteURL(newURL, allowedIPs: ["100.64.0.99"])
         XCTAssertEqual(try send("/", headers: serveHeaders()).status, 403)
         XCTAssertEqual(
             try send("/", headers: ["Host": newHost, "X-Forwarded-For": "100.64.0.99"]).status,

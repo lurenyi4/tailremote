@@ -1,7 +1,39 @@
 import CommonCrypto
 import Foundation
+import Security
+
+final class UpdateRedirectValidator: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowURL: @Sendable (URL) -> Bool
+
+    init(allowURL: @escaping @Sendable (URL) -> Bool = UpdateManifest.isTrustedDownloadURL) {
+        self.allowURL = allowURL
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url, allowURL(targetURL) else {
+            NSLog("TailRemote updater: blocked untrusted redirect to %@", request.url?.absoluteString ?? "<nil>")
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
 
 extension AppUpdater {
+
+    #if TAILREMOTE_RELEASE_APP
+    nonisolated static let defaultStrictReleaseTrust = true
+    nonisolated static let defaultUseRunningProcessIdentity = true
+    #else
+    nonisolated static let defaultStrictReleaseTrust = false
+    nonisolated static let defaultUseRunningProcessIdentity = false
+    #endif
 
     // MARK: - Networking & Verification
 
@@ -10,16 +42,28 @@ extension AppUpdater {
     ) {
         let config = makeSessionConfiguration()
         let endpoint = manifestEndpoint
+        let allowURL = allowDownloadURL
+        guard allowURL(endpoint) else {
+            completion(.failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Update manifest URL is not trusted."
+            ])))
+            return
+        }
         DispatchQueue.global(qos: .utility).async {
             config.timeoutIntervalForRequest = 10
             config.timeoutIntervalForResource = 15
-            let session = URLSession(configuration: config)
+            let delegate = UpdateRedirectValidator(allowURL: allowURL)
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
             var request = URLRequest(url: endpoint)
             request.cachePolicy = .reloadIgnoringLocalCacheData
             let task = session.dataTask(with: request) { data, response, error in
                 let result: Result<UpdateManifest, Error>
                 if let error {
                     result = .failure(error)
+                } else if let finalURL = response?.url, !allowURL(finalURL) {
+                    result = .failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Update manifest redirected to an untrusted host."
+                    ]))
                 } else if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let data {
                     result = Result { try UpdateManifest(data: data) }
                 } else {
@@ -56,6 +100,20 @@ extension AppUpdater {
             return
         }
         let url = urls[index]
+        guard allowDownloadURL(url) else {
+            let err = NSError(domain: "TailRemoteUpdater", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Update download URL is not on an allowed HTTPS host."
+            ])
+            downloadWithFallback(
+                urls: urls,
+                index: index + 1,
+                lastError: err,
+                opID: opID,
+                onProgress: onProgress,
+                completion: completion
+            )
+            return
+        }
         let task = downloadSingle(url: url, onProgress: onProgress) { [weak self] result in
             guard let self else {
                 if case .success(let dest) = result { try? FileManager.default.removeItem(at: dest) }
@@ -98,8 +156,10 @@ extension AppUpdater {
         let config = makeSessionConfiguration()
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 300
+        let allowURL = allowDownloadURL
+        let delegate = UpdateRedirectValidator(allowURL: allowURL)
         let state = ProgressState()
-        let session = URLSession(configuration: config)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         let task = session.downloadTask(with: url) { location, response, error in
             state.lock.withLock {
                 state.observation?.invalidate()
@@ -108,6 +168,10 @@ extension AppUpdater {
             let result: Result<URL, Error>
             if let error {
                 result = .failure(error)
+            } else if let finalURL = response?.url, !allowURL(finalURL) {
+                result = .failure(NSError(domain: "TailRemoteUpdater", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Update download redirected to an untrusted host."
+                ]))
             } else if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 result = .failure(NSError(domain: "TailRemoteUpdater", code: 3, userInfo: [
                     NSLocalizedDescriptionKey: "Download failed with HTTP status \(http.statusCode)."
@@ -203,6 +267,9 @@ extension AppUpdater {
             unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
             unzip.arguments = ["-xk", zipURL.path, stageDir.path]
         }
+        unzip.standardInput = FileHandle.nullDevice
+        unzip.standardOutput = FileHandle.nullDevice
+        unzip.standardError = FileHandle.nullDevice
         try unzip.run()
         unzip.waitUntilExit()
         guard unzip.terminationStatus == 0 else {
@@ -228,49 +295,170 @@ extension AppUpdater {
             ])
         }
 
-        let verify = Process()
-        verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        verify.arguments = ["--verify", "--deep", "--strict", newApp.path]
-        try verify.run()
-        verify.waitUntilExit()
-        guard verify.terminationStatus == 0 else {
+        try verifyAppBundleSignature(stagedAppURL: newApp, installedAppURL: installedApp.bundleURL)
+        return newApp
+    }
+
+    private nonisolated static func isValidAppleTeamID(_ teamID: String) -> Bool {
+        guard !teamID.isEmpty, teamID.utf8.count <= 32 else { return false }
+        return teamID.utf8.allSatisfy { b in
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39)
+        }
+    }
+
+    private nonisolated static func copySigningIdentity(
+        from staticCode: SecStaticCode
+    ) -> (teamID: String?, bundleIdentifier: String?, designatedRequirement: SecRequirement?) {
+        var infoRef: CFDictionary?
+        var teamID: String?
+        var identifier: String?
+        if SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
+           let info = infoRef as? [String: Any] {
+            if let rawTeam = (info[kSecCodeInfoTeamIdentifier as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTeam.isEmpty {
+                teamID = rawTeam
+            }
+            identifier = info[kSecCodeInfoIdentifier as String] as? String
+        }
+        var requirement: SecRequirement?
+        if SecCodeCopyDesignatedRequirement(staticCode, [], &requirement) != errSecSuccess {
+            requirement = nil
+        }
+        return (teamID, identifier, requirement)
+    }
+
+    nonisolated static func verifyAppBundleSignature(
+        stagedAppURL: URL,
+        installedAppURL: URL,
+        requireStrictReleaseTrust: Bool = defaultStrictReleaseTrust,
+        useRunningProcessIdentity: Bool = defaultUseRunningProcessIdentity,
+        assessGatekeeper: ((URL) throws -> Void)? = nil
+    ) throws {
+        var stagedCodeRef: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(stagedAppURL as CFURL, [], &stagedCodeRef) == errSecSuccess,
+              let stagedCode = stagedCodeRef else {
             throw NSError(domain: "TailRemoteUpdater", code: 7, userInfo: [
                 NSLocalizedDescriptionKey: "Update package failed macOS code signature verification."
             ])
         }
 
-        // If the running app has a real Apple Team ID, require the downloaded update to match it.
-        if let currentTeam = codeSigningTeamID(for: installedApp.bundleURL), !currentTeam.isEmpty {
-            let nextTeam = codeSigningTeamID(for: newApp)
-            guard nextTeam == currentTeam else {
+        let validationFlags = SecCSFlags(
+            rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
+        )
+
+        var referenceCode: SecStaticCode?
+        if useRunningProcessIdentity {
+            var selfCode: SecCode?
+            var selfStatic: SecStaticCode?
+            if SecCodeCopySelf([], &selfCode) == errSecSuccess,
+               let selfCode,
+               SecCodeCopyStaticCode(selfCode, [], &selfStatic) == errSecSuccess {
+                referenceCode = selfStatic
+            }
+        } else {
+            var installedCode: SecStaticCode?
+            if SecStaticCodeCreateWithPath(installedAppURL as CFURL, [], &installedCode) == errSecSuccess {
+                referenceCode = installedCode
+            }
+        }
+
+        let referenceIdentity = referenceCode.map { copySigningIdentity(from: $0) }
+        let installedTeamID = referenceIdentity?.teamID
+        let installedRequirement = referenceIdentity?.designatedRequirement
+
+        if requireStrictReleaseTrust {
+            guard let teamID = installedTeamID,
+                  isValidAppleTeamID(teamID),
+                  let designatedReq = installedRequirement else {
+                throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "Could not verify the installed app's Apple Developer ID signing requirement."
+                ])
+            }
+            guard SecStaticCodeCheckValidity(stagedCode, validationFlags, designatedReq) == errSecSuccess else {
+                throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "Update code signature does not match the installed app."
+                ])
+            }
+            let strictReqString =
+                "identifier \"\(InstalledAppBundle.expectedBundleIdentifier)\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"\(teamID)\""
+            var strictReq: SecRequirement?
+            guard SecRequirementCreateWithString(strictReqString as CFString, [], &strictReq) == errSecSuccess,
+                  let strictReq,
+                  SecStaticCodeCheckValidity(stagedCode, validationFlags, strictReq) == errSecSuccess else {
+                throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "Update package failed Apple Developer ID code signature verification."
+                ])
+            }
+            if let assessGatekeeper {
+                try assessGatekeeper(stagedAppURL)
+            } else {
+                try verifyGatekeeperAssessment(for: stagedAppURL)
+            }
+            return
+        }
+
+        if let teamID = installedTeamID {
+            guard isValidAppleTeamID(teamID),
+                  let designatedReq = installedRequirement else {
+                throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "Could not verify the installed app's code signing requirement."
+                ])
+            }
+            guard SecStaticCodeCheckValidity(stagedCode, validationFlags, designatedReq) == errSecSuccess else {
+                throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
+                    NSLocalizedDescriptionKey: "Update code signature does not match the installed app."
+                ])
+            }
+            let teamReqString =
+                "identifier \"\(InstalledAppBundle.expectedBundleIdentifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
+            var teamReq: SecRequirement?
+            guard SecRequirementCreateWithString(teamReqString as CFString, [], &teamReq) == errSecSuccess,
+                  let teamReq,
+                  SecStaticCodeCheckValidity(stagedCode, validationFlags, teamReq) == errSecSuccess else {
                 throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
                     NSLocalizedDescriptionKey: "Update signature Team ID does not match the installed app."
                 ])
             }
+            return
         }
-        return newApp
+
+        guard SecStaticCodeCheckValidity(stagedCode, validationFlags, nil) == errSecSuccess else {
+            throw NSError(domain: "TailRemoteUpdater", code: 7, userInfo: [
+                NSLocalizedDescriptionKey: "Update package failed macOS code signature verification."
+            ])
+        }
+        let stagedIdentity = copySigningIdentity(from: stagedCode)
+        guard stagedIdentity.bundleIdentifier == InstalledAppBundle.expectedBundleIdentifier else {
+            throw NSError(domain: "TailRemoteUpdater", code: 7, userInfo: [
+                NSLocalizedDescriptionKey: "Update code signing identifier does not match TailRemote."
+            ])
+        }
     }
 
-    private nonisolated static func codeSigningTeamID(for appURL: URL) -> String? {
+    private nonisolated static func verifyGatekeeperAssessment(for appURL: URL) throws {
         let proc = Process()
-        let pipe = Pipe()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-        proc.arguments = ["-dv", "--verbose=2", appURL.path]
-        proc.standardError = pipe
-        proc.standardOutput = Pipe()
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            let output = String(data: data, encoding: .utf8) ?? ""
-            for line in output.split(separator: "\n") {
-                if line.hasPrefix("TeamIdentifier=") {
-                    let value = line.dropFirst("TeamIdentifier=".count).trimmingCharacters(in: .whitespaces)
-                    return value == "not set" ? nil : value
-                }
-            }
-        } catch {}
-        return nil
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+        proc.arguments = ["--assess", "--type", "execute", appURL.path]
+        proc.standardInput = FileHandle.nullDevice
+        let stdout = Pipe()
+        let stderr = Pipe()
+        proc.standardOutput = stdout
+        proc.standardError = stderr
+        try proc.run()
+        let errDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = stderr.fileHandleForReading.readDataToEndOfFile()
+            errDone.signal()
+        }
+        _ = stdout.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            throw NSError(domain: "TailRemoteUpdater", code: 8, userInfo: [
+                NSLocalizedDescriptionKey: "Update package failed macOS Gatekeeper notarization assessment."
+            ])
+        }
     }
 
     nonisolated static func checkInstallWritable(for target: InstalledAppBundle) throws {

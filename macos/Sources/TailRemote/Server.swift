@@ -85,6 +85,10 @@ actor HostHTTPServer {
     typealias UploadCreator = @Sendable (String, String, String?, String?, Bool, String?) async throws -> (url: URL, handle: FileHandle?, relativePath: String, releaseLease: (@Sendable () -> Void)?)
     typealias DownloadLookup = @Sendable (String) async -> (url: URL, name: String)?
     typealias TailscaleProxyVerifier = @Sendable (_ clientIP: String, _ clientPort: UInt16, _ serverPort: UInt16) -> Bool
+    typealias TailnetPeerRefresher = @Sendable () async -> Set<String>?
+
+    static let htmlContentSecurityPolicy =
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
     private let listener: TailHTTPServer
     private let pacer: HTTPTransferPacer
@@ -92,9 +96,10 @@ actor HostHTTPServer {
     private var directTask: Task<Void, Never>?
     private let directAdvertiser = DirectNetworkAdvertiser()
     var directConfig = DirectNetworkConfig()
-    private var directBoundPort: UInt16 = 0
+    var directBoundPort: UInt16 = 0
     private var directGeneration: UInt64 = 0
-    var authFailures: [String: [Date]] = [:]
+    var authRateLimiter = DirectAuthRateLimiter()
+    var directSessions: [String: Date] = [:]
 
     private let webRoot: URL
     private let handler: Handler
@@ -102,12 +107,16 @@ actor HostHTTPServer {
     private let downloadLookup: DownloadLookup
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
+    private let tailnetPeerRefresher: TailnetPeerRefresher?
     nonisolated let localKey: String
     private let localKeyURL: URL?
     private var persistedLocalKey = false
     private var stopped = false
     private var remoteOrigin: String?
     private var remoteAvailable = false
+    private var allowedTailnetIPs: Set<String> = []
+    private var remoteGeneration: UInt64 = 0
+    private var lastTailnetPeerRefresh: Date = .distantPast
 
     /// Thread-safe lazily-cached 180×180 PNG rendered once from `TailRemote.icns` in the app bundle.
     static let cachedAppleTouchIconPNG: Data? = {
@@ -158,23 +167,42 @@ actor HostHTTPServer {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
         localKey: String = LocalKeyStore.generateKey(),
-        localKeyURL: URL? = nil
+        localKeyURL: URL? = nil,
+        tailnetPeerRefresher: TailnetPeerRefresher? = nil
     ) {
         self.pacer = pacer
-        self.listener = TailHTTPServer(host: "127.0.0.1", port: port, pacer: pacer)
+        // Loopback listener receives both local panel traffic and all Tailscale Serve proxied peers over 127.0.0.1.
+        self.listener = TailHTTPServer(
+            host: "127.0.0.1",
+            port: port,
+            maxConnections: TailHTTPServer.defaultMaxConnections,
+            maxConnectionsPerIP: TailHTTPServer.defaultMaxConnections,
+            pacer: pacer
+        )
         self.webRoot = webRoot
         self.handler = handler
         self.createUpload = createUpload
         self.downloadLookup = downloadLookup
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
+        self.tailnetPeerRefresher = tailnetPeerRefresher
         self.localKey = localKey
         self.localKeyURL = localKeyURL
     }
 
-    func setRemoteURL(_ url: URL?) {
+    func setRemoteURL(_ url: URL?, allowedIPs: Set<String> = []) {
+        remoteGeneration &+= 1
         remoteOrigin = url?.absoluteString
         remoteAvailable = url != nil
+        if url == nil {
+            allowedTailnetIPs = []
+        } else {
+            allowedTailnetIPs = Set(
+                allowedIPs
+                    .map { DirectNetwork.normalizeMappedIPv4($0).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+        }
         syncAdvertiser()
     }
 
@@ -184,9 +212,13 @@ actor HostHTTPServer {
     }
 
     private func syncAdvertiser() {
+        guard directConfig.enabled, directBoundPort > 0 else {
+            directAdvertiser.stop()
+            return
+        }
         directAdvertiser.sync(
-            remoteURL: remoteAvailable ? remoteOrigin : nil,
-            directPort: directConfig.enabled ? directBoundPort : nil
+            remoteURL: nil,
+            directPort: directBoundPort
         )
     }
     func waitUntilListening() async throws { try await listener.waitUntilListening() }
@@ -200,9 +232,13 @@ actor HostHTTPServer {
     func stop() async {
         stopped = true
         directGeneration &+= 1
+        remoteGeneration &+= 1
         directConfig.enabled = false
+        clearDirectSessions()
+        clearAllAuthFailures()
         remoteOrigin = nil
         remoteAvailable = false
+        allowedTailnetIPs.removeAll()
         await stopDirect()
         await listener.stop()
         if persistedLocalKey, let localKeyURL {
@@ -237,6 +273,7 @@ actor HostHTTPServer {
 
         if !config.enabled {
             directConfig = config
+            clearDirectSessions()
             clearAllAuthFailures()
             await stopDirect()
             return
@@ -252,7 +289,9 @@ actor HostHTTPServer {
 
         let needsRestart = !listenerAlive || directConfig.port != config.port
         guard needsRestart else {
+            let tokenChanged = config.token != directConfig.token
             directConfig = config
+            if tokenChanged { clearDirectSessions() }
             clearAllAuthFailures()
             directBoundPort = await directListener?.listeningPort ?? config.port
             guard gen == directGeneration else { return }
@@ -284,12 +323,14 @@ actor HostHTTPServer {
             return
         }
 
+        let tokenChanged = config.token != directConfig.token
         let oldServer = directListener
         let oldTask = directTask
         directListener = newServer
         directTask = newTask
         directConfig = config
         directBoundPort = boundPort
+        if tokenChanged { clearDirectSessions() }
         clearAllAuthFailures()
         syncAdvertiser()
 
@@ -314,6 +355,33 @@ actor HostHTTPServer {
 
     // MARK: - Loopback & Tailscale Serve Handler
 
+    private func isAllowedTailnetIP(_ ip: String) async -> Bool {
+        if allowedTailnetIPs.contains(ip) {
+            return true
+        }
+        guard let refresher = tailnetPeerRefresher,
+              TSAccess.isTailscaleIP(ip) else {
+            return false
+        }
+        let now = Date()
+        guard now.timeIntervalSince(lastTailnetPeerRefresh) >= 5 else {
+            return false
+        }
+        lastTailnetPeerRefresh = now
+        let gen = remoteGeneration
+        if let refreshed = await refresher(), gen == remoteGeneration {
+            let normalized = Set(
+                refreshed
+                    .map { DirectNetwork.normalizeMappedIPv4($0).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+            if !normalized.isEmpty {
+                allowedTailnetIPs = normalized
+            }
+        }
+        return allowedTailnetIPs.contains(ip)
+    }
+
     private func httpResponse(to request: HTTPRequest) async -> HostResponse {
         let headers = request.headers
         // Serve passes the original authority. Never accept a public Funnel request.
@@ -327,16 +395,23 @@ actor HostHTTPServer {
             && headers["x-tailremote-local"].map { DirectNetworkConfig.constantTimeEqual($0, localKey) } == true
         let local = host == localAuthority && headers["x-forwarded-for"] == nil && localSecretOk
         let origin = (local ? "http://" : "https://") + host
-        let isVerifiedRemote = !local
+        let rawClientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
+            .trimmingCharacters(in: .whitespaces)
+        let normalizedClientIP = rawClientIP.map { DirectNetwork.normalizeMappedIPv4($0).lowercased() }
+        var isVerifiedRemote = !local
             && origin == remoteOrigin
-            && headers["x-forwarded-for"] != nil
+            && normalizedClientIP.map({ !$0.isEmpty }) == true
             && boundPort.map { tailscaleProxyVerifier(request.clientIP, request.clientPort, $0) } == true
+        if isVerifiedRemote, let ip = normalizedClientIP {
+            isVerifiedRemote = await isAllowedTailnetIP(ip)
+        }
         guard local || isVerifiedRemote else {
             return .error("Unknown host.", status: 403)
         }
         if !local && !remoteAvailable {
-            if request.path.hasPrefix("/api/") && request.method != "GET",
-               !originMatches(headers["origin"], expected: origin) {
+            if request.path.hasPrefix("/api/"),
+               isForbiddenCrossOriginFetch(headers)
+                || (request.method != "GET" && !originMatches(headers["origin"], expected: origin)) {
                 return .error("Open this action from TailRemote.", status: 403)
             }
             return .error(
@@ -346,14 +421,27 @@ actor HostHTTPServer {
             )
         }
 
-        let clientIP = headers["x-forwarded-for"]?.split(separator: ",").last?
-            .trimmingCharacters(in: .whitespaces)
-        return await response(to: request, local: local, direct: false, origin: origin, clientIP: clientIP, hostHeader: host)
+        return await response(
+            to: request,
+            local: local,
+            direct: false,
+            origin: origin,
+            clientIP: local ? nil : normalizedClientIP,
+            hostHeader: host
+        )
     }
 
     func originMatches(_ actual: String?, expected: String) -> Bool {
         guard let actual else { return false }
         return actual.lowercased() == expected.lowercased()
+    }
+
+    func isForbiddenCrossOriginFetch(_ headers: [String: String]) -> Bool {
+        guard let site = headers["sec-fetch-site"]?.trimmingCharacters(in: .whitespaces).lowercased(),
+              !site.isEmpty else {
+            return false
+        }
+        return site == "cross-site" || site == "cross-origin"
     }
 
     // MARK: - Shared File & API Handlers
@@ -442,6 +530,7 @@ actor HostHTTPServer {
                 "content-type": "application/octet-stream",
                 "cache-control": "no-store",
                 "x-frame-options": "DENY",
+                "x-content-type-options": "nosniff",
                 "content-disposition": "attachment; filename=\"\(asciiFallback)\"; filename*=UTF-8''\(encoded)"
             ],
             file: body
@@ -452,9 +541,24 @@ actor HostHTTPServer {
         if path == "/" || path.hasPrefix("/display/") {
             return ("index.html", "text/html; charset=utf-8")
         }
+        if path.hasPrefix("/i18n/") {
+            let name = String(path.dropFirst("/i18n/".count))
+            guard name.hasSuffix(".json") else { return nil }
+            let stem = String(name.dropLast(".json".count))
+            guard !stem.isEmpty, stem.count <= 32,
+                  stem.unicodeScalars.allSatisfy({
+                      ($0.value >= 0x41 && $0.value <= 0x5A) ||
+                      ($0.value >= 0x61 && $0.value <= 0x7A) ||
+                      ($0.value >= 0x30 && $0.value <= 0x39) ||
+                      $0.value == 0x2D
+                  }) else {
+                return nil
+            }
+            return ("i18n/\(stem).json", "application/json; charset=utf-8")
+        }
         // The bundle ships flat, read-only web assets.
         let file = String(path.dropFirst())
-        guard !file.contains("/") else { return nil }
+        guard !file.isEmpty, !file.contains("/"), !file.contains("\\"), file != ".", file != ".." else { return nil }
         switch (file as NSString).pathExtension {
         case "js": return (file, "text/javascript")
         case "css": return (file, "text/css")
@@ -466,12 +570,12 @@ actor HostHTTPServer {
         }
     }
 
-    private static func inlineStatusHTML(_ body: Data, statusJSON: Data) -> Data? {
+    static func inlineStatusHTML(_ body: Data, statusJSON: Data) -> Data? {
         guard let html = String(data: body, encoding: .utf8),
-              let range = html.range(of: "<script"),
+              let range = html.range(of: "</head>", options: .caseInsensitive),
               let json = String(data: statusJSON, encoding: .utf8) else { return nil }
-        var script = "<script>window.__trInitialStatus="
-        script.reserveCapacity(json.count + 48)
+        var script = "<script type=\"application/json\" id=\"tr-initial-status\">"
+        script.reserveCapacity(json.count + 64)
         for scalar in json.unicodeScalars {
             switch scalar.value {
             case 0x3C: script += "\\u003c"
@@ -482,13 +586,16 @@ actor HostHTTPServer {
             default: script.unicodeScalars.append(scalar)
             }
         }
-        script += ";</script>"
+        script += "</script>"
         var inlined = html
         inlined.insert(contentsOf: script, at: range.lowerBound)
         return inlined.data(using: .utf8)!
     }
 
     func response(to request: HTTPRequest, local: Bool, direct: Bool, origin: String, clientIP: String?, hostHeader: String?, inlineStatus: Bool = true) async -> HostResponse {
+        if request.path.hasPrefix("/api/"), isForbiddenCrossOriginFetch(request.headers) {
+            return .error("Open this action from TailRemote.", status: 403)
+        }
         if request.path == "/api/files/upload" && request.method == "POST" {
             guard originMatches(request.headers["origin"], expected: origin) else {
                 return .error("Open this action from TailRemote.", status: 403)
@@ -532,6 +639,11 @@ actor HostHTTPServer {
             return .error("Not found.", status: 404)
         }
         let url = webRoot.appendingPathComponent(resource.file)
+        let isHTML = resource.mime.hasPrefix("text/html")
+        let htmlHeaders: [String: String] = isHTML ? [
+            "Content-Security-Policy": Self.htmlContentSecurityPolicy,
+            "Referrer-Policy": "no-referrer"
+        ] : [:]
         if let body = try? await HTTPFileIO.run({ try Data(contentsOf: url) }) {
             if resource.file == "index.html", request.method == "GET", inlineStatus,
                let statusResp = try? await handler(HostRequest(
@@ -546,9 +658,11 @@ actor HostHTTPServer {
                )),
                statusResp.status == 200,
                let inlined = Self.inlineStatusHTML(body, statusJSON: statusResp.body) {
-                return HostResponse(status: 200, type: resource.mime, body: inlined, extraHeaders: ["Cache-Control": "no-store"])
+                var extra = htmlHeaders
+                extra["Cache-Control"] = "no-store"
+                return HostResponse(status: 200, type: resource.mime, body: inlined, extraHeaders: extra)
             }
-            return HostResponse(status: 200, type: resource.mime, body: body)
+            return HostResponse(status: 200, type: resource.mime, body: body, extraHeaders: htmlHeaders)
         }
         if resource.file == "icon-180.png", let png = appleTouchIconProvider?() ?? Self.cachedAppleTouchIconPNG {
             return HostResponse(status: 200, type: "image/png", body: png, extraHeaders: [

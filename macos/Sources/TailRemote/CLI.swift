@@ -319,7 +319,11 @@ enum TailRemoteCLI {
                 cfg.port = UInt16(port)
             }
             if rotateToken || (cfg.enabled && cfg.token.isEmpty) {
-                cfg.token = DirectNetworkConfig.generateToken()
+                let generated = DirectNetworkConfig.generateToken()
+                guard !generated.isEmpty else {
+                    return failC("Could not generate Direct Network passcode.")
+                }
+                cfg.token = generated
             }
             do {
                 try SettingsStore.saveDirectNetwork(cfg)
@@ -679,6 +683,12 @@ enum TailRemoteCLI {
         return parseJSON(data)
     }
 
+    private static let localSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        return URLSession(configuration: config)
+    }()
+
     @inline(never)
     private static func localRequest(method: UnsafePointer<CChar>, path: String, body: Data?, timeout: TimeInterval = 5) -> LocalRequestResult {
         guard let url = URL(string: "http://127.0.0.1:17581" + path) else { return .transportError("Invalid local API URL.") }
@@ -697,7 +707,7 @@ enum TailRemoteCLI {
         }
         let sem = DispatchSemaphore(value: 0)
         var result: LocalRequestResult = .transportError("Could not reach local TailRemote host.")
-        URLSession.shared.dataTask(with: req) { data, response, error in
+        localSession.dataTask(with: req) { data, response, error in
             if let http = response as? HTTPURLResponse {
                 result = .response(http.statusCode, data)
             } else if let urlErr = error as? URLError, urlErr.code == .cannotConnectToHost {

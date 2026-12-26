@@ -23,6 +23,48 @@ struct TSAccess: Sendable {
         self.online = online
     }
 
+    /// All normalized tailnet IPs authorized to reach this host via Tailscale Serve (self + peers).
+    var allowedIPs: Set<String> {
+        var result = Set<String>()
+        for ip in addresses {
+            let normalized = DirectNetwork.normalizeMappedIPv4(ip).lowercased()
+            if !normalized.isEmpty { result.insert(normalized) }
+        }
+        for peer in peers {
+            for ip in peer.TailscaleIPs ?? [] {
+                let normalized = DirectNetwork.normalizeMappedIPv4(ip).lowercased()
+                if !normalized.isEmpty { result.insert(normalized) }
+            }
+        }
+        return result
+    }
+
+    static func isTailscaleIP(_ raw: String) -> Bool {
+        let stripped = raw.split(separator: "%", maxSplits: 1).first.map(String.init) ?? raw
+        let normalized = DirectNetwork.normalizeMappedIPv4(stripped).lowercased()
+        guard !normalized.isEmpty else { return false }
+
+        var addr4 = in_addr()
+        if normalized.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            let hostOrder = UInt32(bigEndian: addr4.s_addr)
+            // Tailscale CGNAT range 100.64.0.0/10
+            return (hostOrder & 0xFFC0_0000) == 0x6440_0000
+        }
+
+        var addr6 = in6_addr()
+        if normalized.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            return withUnsafeBytes(of: &addr6) { rawBytes in
+                // Tailscale ULA prefix fd7a:115c:a1e0::/48
+                rawBytes.count >= 6
+                    && rawBytes[0] == 0xFD && rawBytes[1] == 0x7A
+                    && rawBytes[2] == 0x11 && rawBytes[3] == 0x5C
+                    && rawBytes[4] == 0xA1 && rawBytes[5] == 0xE0
+            }
+        }
+
+        return false
+    }
+
     struct AccessError: LocalizedError, Equatable {
         let errorDescription: String?
         let isTransient: Bool
@@ -414,6 +456,22 @@ struct TSAccess: Sendable {
     static func peersSync() throws -> [Node] {
         let state = try status(executable())
         return Array((state.Peer ?? [:]).values)
+    }
+
+    static func currentAllowedIPsSync() throws -> Set<String> {
+        let state = try status(executable())
+        var result = Set<String>()
+        for ip in state.Self?.TailscaleIPs ?? [] {
+            let normalized = DirectNetwork.normalizeMappedIPv4(ip).lowercased()
+            if !normalized.isEmpty { result.insert(normalized) }
+        }
+        for peer in (state.Peer ?? [:]).values {
+            for ip in peer.TailscaleIPs ?? [] {
+                let normalized = DirectNetwork.normalizeMappedIPv4(ip).lowercased()
+                if !normalized.isEmpty { result.insert(normalized) }
+            }
+        }
+        return result
     }
 
     static func peers(completion: @escaping @Sendable (Result<[Node], Error>) -> Void) {

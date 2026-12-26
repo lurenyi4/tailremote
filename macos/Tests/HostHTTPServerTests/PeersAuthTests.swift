@@ -103,6 +103,12 @@ final class PeersAuthTests: XCTestCase {
             lan: [LANInterface(mac: "aa:bb:cc:dd:ee:ff", ip: "192.168.1.20", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")]
         )
 
+        final class RefreshTracker: @unchecked Sendable {
+            let lock = NSLock()
+            var values: [Bool] = []
+        }
+        let refreshTracker = RefreshTracker()
+
         let directPort = try unusedPort()
         let directToken = "A3K9M7"
         let host = await MainActor.run { () -> HostController in
@@ -113,8 +119,9 @@ final class PeersAuthTests: XCTestCase {
                 peers: [sampleNode]
             )
             controller.directConfig = DirectNetworkConfig(enabled: true, port: directPort, token: directToken)
-            controller.peersDiscoverer = { nodes, _ in
-                PeerDiscovery.peersJSONPayload(peers: [samplePeer], nodes: nodes)
+            controller.peersDiscoverer = { nodes, forceRefresh in
+                refreshTracker.lock.withLock { refreshTracker.values.append(forceRefresh) }
+                return PeerDiscovery.peersJSONPayload(peers: [samplePeer], nodes: nodes)
             }
             return controller
         }
@@ -136,38 +143,82 @@ final class PeersAuthTests: XCTestCase {
             }
         )
         server = srv
-        await srv.setRemoteURL(URL(string: "https://mac.ts.net:7443")!)
+        await srv.setRemoteURL(URL(string: "https://mac.ts.net:7443")!, allowedIPs: ["100.64.0.10", "100.64.0.20", "100.64.0.99"])
         runTask = Task { try await srv.run() }
         try await srv.waitUntilListening()
         let listeningPort = await srv.listeningPort
         let mainPort = try XCTUnwrap(listeningPort)
         try await srv.configureDirect(DirectNetworkConfig(enabled: true, port: directPort, token: directToken))
 
-        // 1. Local panel request -> 200
+        // 1. Local panel request -> 200 (and GET ?refresh=1 honors forceRefresh)
         let localResp = try request(
-            "/api/peers",
+            "/api/peers?refresh=1",
             hostHeader: "127.0.0.1:\(mainPort)",
             headers: ["X-TailRemote-Local": srv.localKey],
             on: mainPort
         )
         XCTAssertEqual(localResp.status, 200)
         try assertPeerPayload(localResp.body)
+        XCTAssertEqual(refreshTracker.lock.withLock { $0.last }, true)
 
-        // 2. Tailscale-authenticated remote request -> 200
+        // 2. Tailscale-authenticated remote request -> 200, but GET ?refresh=1 ignores forceRefresh!
         let tsResp = try request(
-            "/api/peers",
+            "/api/peers?refresh=1",
             hostHeader: "mac.ts.net:7443",
             headers: ["X-Forwarded-For": "100.64.0.99"],
             on: mainPort
         )
         XCTAssertEqual(tsResp.status, 200)
         try assertPeerPayload(tsResp.body)
+        XCTAssertEqual(refreshTracker.lock.withLock { $0.last }, false)
 
-        // 3. Direct Network authenticated remote request -> 403
+        // 2b. Remote POST /api/peers requires Origin and triggers forceRefresh=true.
+        let tsPostNoOrigin = try request(
+            "/api/peers",
+            method: "POST",
+            hostHeader: "mac.ts.net:7443",
+            headers: ["X-Forwarded-For": "100.64.0.99"],
+            on: mainPort
+        )
+        XCTAssertEqual(tsPostNoOrigin.status, 403)
+
+        let tsPostResp = try request(
+            "/api/peers",
+            method: "POST",
+            hostHeader: "mac.ts.net:7443",
+            headers: ["X-Forwarded-For": "100.64.0.99", "Origin": "https://mac.ts.net:7443"],
+            on: mainPort
+        )
+        XCTAssertEqual(tsPostResp.status, 200)
+        try assertPeerPayload(tsPostResp.body)
+        XCTAssertEqual(refreshTracker.lock.withLock { $0.last }, true)
+
+        // 2c. Cross-site Sec-Fetch-Site on GET /api/peers -> 403.
+        let tsCrossSite = try request(
+            "/api/peers",
+            hostHeader: "mac.ts.net:7443",
+            headers: ["X-Forwarded-For": "100.64.0.99", "Sec-Fetch-Site": "cross-site"],
+            on: mainPort
+        )
+        XCTAssertEqual(tsCrossSite.status, 403)
+
+        // 3. Direct Network authenticated remote request -> 403 (using issued opaque session cookie)
+        let directAuth = try request(
+            "/api/auth",
+            method: "POST",
+            hostHeader: "127.0.0.1:\(directPort)",
+            headers: ["Origin": "http://127.0.0.1:\(directPort)"],
+            body: Data("{\"token\":\"\(directToken)\"}".utf8),
+            on: directPort
+        )
+        XCTAssertEqual(directAuth.status, 200)
+        let directCookie = try XCTUnwrap(
+            directAuth.headers["set-cookie"]?.split(separator: ";").first.map(String.init)
+        )
         let directAuthResp = try request(
             "/api/peers",
             hostHeader: "127.0.0.1:\(directPort)",
-            headers: ["Cookie": "tr_direct=\(directToken)"],
+            headers: ["Cookie": directCookie],
             on: directPort
         )
         XCTAssertEqual(directAuthResp.status, 403)
@@ -183,6 +234,14 @@ final class PeersAuthTests: XCTestCase {
         // 5. Unauthenticated / untrusted remote requests on main listener -> 403
         let noXFF = try request("/api/peers", hostHeader: "mac.ts.net:7443", on: mainPort)
         XCTAssertEqual(noXFF.status, 403)
+
+        let unknownXFF = try request(
+            "/api/peers",
+            hostHeader: "mac.ts.net:7443",
+            headers: ["X-Forwarded-For": "100.64.0.250"],
+            on: mainPort
+        )
+        XCTAssertEqual(unknownXFF.status, 403)
 
         let wrongHost = try request(
             "/api/peers",
